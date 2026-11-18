@@ -56,10 +56,15 @@ namespace spatial_audio {
   }
   constexpr size_t carrier_bytes = 61440, process_bytes = 30720;
   inline void
-  validate_carrier(std::span<const uint8_t> b) {
-    require(b.size() == carrier_bytes, "incomplete MAT carrier cycle");
+  validate_carrier_header(std::span<const uint8_t> b) {
+    require(b.size() >= 8, "incomplete MAT carrier header");
     require(b[0] == 0x72 && b[1] == 0xf8 && b[2] == 0x1f && b[3] == 0x4e, "MAT carrier preamble");
     auto pc = uint32_t(b[4]) | (uint32_t(b[5]) << 8), pd = uint32_t(b[6]) | (uint32_t(b[7]) << 8);
     require((pc & 31) == 0x16 && !(pc & 0x80) && pd >= 2 && pd <= carrier_bytes - 8 && !(pd & 1), "MAT-family carrier dimensions");
+  }
+  inline void
+  validate_carrier(std::span<const uint8_t> b) {
+    require(b.size() == carrier_bytes, "incomplete MAT carrier cycle");
+    validate_carrier_header(b);
   }
 }  // namespace spatial_audio

@@ -7,15 +7,20 @@
 // The pinned Windows wrapper emits 480-frame/30720-byte halves. Assemble them
 // without interpreting or changing the native PCM/metadata. Only an initial
 // partial half may be omitted; never resynchronize a damaged live stream.
+// Both spans remain valid until the reader acknowledges the second ring record.
+struct NativeCycleView {
+  uint64_t qpc;
+  std::span<const BYTE> first, second;
+};
 class NativeOutputRelay {
-  Cycle pending_ {};
+  std::array<BYTE, spatial_audio::process_bytes> pending_first_;
   uint64_t wrapper_ = 0, implementation_ = 0, last_qpc_ = 0, next_ = 0;
   uint32_t endpoint_slot_ = 0;
   bool first_half_ = false, aligned_ = false;
   uint64_t skipped_ = 0;
 
 public:
-  std::optional<Cycle> accept(const native_output::Record &record, std::span<const BYTE> bytes) {
+  std::optional<NativeCycleView> accept(const native_output::Record &record, std::span<const BYTE> bytes) {
     require(record.sequence == next_++ && record.qpc > last_qpc_ && record.qpc <= INT64_MAX,
       "Native output sequence/clock discontinuity");
     last_qpc_ = record.qpc;
@@ -38,26 +43,23 @@ public:
         skipped_ = bytes.size();
         return {};
       }
-      memcpy(pending_.bytes.data(), bytes.data(), bytes.size());
+      memcpy(pending_first_.data(), bytes.data(), bytes.size());
       first_half_ = aligned_ = true;
       return {};
     }
-    memcpy(pending_.bytes.data() + spatial_audio::process_bytes, bytes.data(), bytes.size());
-    spatial_audio::validate_carrier(pending_.bytes);
-    pending_.qpc = record.qpc; // Actual completion time; not an invented source PTS.
+    spatial_audio::validate_carrier_header(pending_first_);
     first_half_ = false;
-    return pending_;
+    return NativeCycleView { record.qpc, pending_first_, bytes };
   }
   uint64_t encoder() const { return implementation_; }
   uint64_t skipped_bytes() const { return skipped_; }
   uint64_t partial_bytes() const { return first_half_ ? spatial_audio::process_bytes : 0; }
 
-  void publish(Shared &pipe, const Cycle &cycle) const {
+  void publish(Shared &pipe, const NativeCycleView &cycle) const {
     std::unique_lock lock(pipe.mutex);
     require(!pipe.failed, pipe.error.c_str());
     if (!pipe.ready) {
-      printf("NATIVE_MAT_READY source=system-native-output carrierBytes=61440 endpointSlot=%u renderer=0x%llx skippedPrefix=%llu reencoded=0\n",
-        endpoint_slot_, wrapper_, skipped_);
+      pipe.log.post(mat_capture_log::Ready { endpoint_slot_, wrapper_, skipped_ });
       pipe.changed.notify_all();
     }
     pipe.ready = true;
@@ -66,17 +68,19 @@ public:
     ++pipe.cycles;
     if (pipe.playing && !pipe.lease_failed && cycle.qpc >= pipe.play_qpc) {
       const auto now = Qpc();
-      if (pipe.queue.size() >= Shared::max_lease_cycles || pipe.too_old(cycle.qpc, now) ||
-          (!pipe.queue.empty() && pipe.too_old(pipe.queue.front().qpc, now))) {
-        // Do not block the ring reader behind a slow network consumer. Close
-        // this generation (including any partial pipe write), then allow a
-        // new authenticated lease. Never skip a cycle within the old lease.
-        pipe.lease_failed = true;
-        pipe.playing = false;
-        pipe.changed.notify_all();
+      if (pipe.queue.size() >= Shared::max_lease_cycles) {
+        pipe.fail_budget("queue_full", cycle.qpc, now);
         return;
       }
-      pipe.queue.push_back(cycle);
+      if (pipe.too_old(cycle.qpc, now)) {
+        pipe.fail_budget("incoming_age", cycle.qpc, now);
+        return;
+      }
+      if (!pipe.queue.empty() && pipe.too_old(pipe.queue.front().qpc, now)) {
+        pipe.fail_budget("queued_age", cycle.qpc, now);
+        return;
+      }
+      pipe.queue.emplace_back(cycle.qpc, cycle.first, cycle.second);
       pipe.queue_peak = (std::max)(pipe.queue_peak, pipe.queue.size());
       pipe.changed.notify_all();
     }

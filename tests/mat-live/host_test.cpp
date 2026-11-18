@@ -6,9 +6,13 @@
 #include <boost/asio/streambuf.hpp>
 #include <boost/asio/write.hpp>
 #include "../../src/spatial_transport/mat_send_progress.h"
+#include "../../src/spatial_transport/mat_send_buffers.h"
 #include "../../src/spatial_transport/mat_audio_recovery.h"
 #include "../../third-party/moonlight-common-c/src/MatLivePlayback.h"
 #include <iostream>
+#include <future>
+#include "../../src/spatial_audio/mat_async_log.h"
+#include "../../src/thread_safe.h"
 static int frames = 0, ends = 0;
 static int
 Cycle(void *, const uint8_t *, int n, uint64_t e, uint64_t d, uint64_t i, uint64_t pts) { return n == 61440 && e == 123 && d == 7 && i == unsigned(frames++) && pts == i * 960; }
@@ -37,6 +41,32 @@ SendProgressContracts() {
   Check(!progress.wait(5, std::chrono::steady_clock::now(), [] { return false; }));
   Check(!progress.wait(5, std::chrono::steady_clock::now() + 100ms, [] { return true; }));
 }
+static void StopWithOutstandingPackets() {
+  using Buffer = util::buffer_t<uint8_t>;
+  using namespace std::chrono_literals;
+  safe::queue_t<Buffer> broadcast(4);
+  std::array<const uint8_t *, 4> allocated {};
+  {
+    spatial_transport::MatSendBuffers<Buffer> pool;
+    spatial_transport::MatSendProgress progress;
+    pool.prepare(MAT_LIVE_PACKET);
+    for (unsigned i = 0; i < allocated.size(); ++i) {
+      auto packet = pool.take(i);
+      *packet.begin() = uint8_t(i + 1);
+      allocated[i] = packet.begin();
+      Check(broadcast.try_raise(std::move(packet)));
+    }
+    Check(!progress.wait(1, std::chrono::steady_clock::now() + 60ms, [] { return true; }));
+  }
+  // The shared broadcaster can discard the stopped session's packets after
+  // its owner has exited, without touching the old pool or freed storage.
+  for (unsigned i = 0; i < allocated.size(); ++i) {
+    auto packet = broadcast.pop();
+    Check(packet && packet->size() == MAT_LIVE_PACKET && packet->begin() == allocated[i] && *packet->begin() == i + 1);
+  }
+  std::cout << "PASS stop with four outstanding MAT packets retaining their original storage\n";
+}
+
 static void
 RecoveryCreditFailure() {
   using namespace std::chrono_literals;
@@ -47,9 +77,29 @@ RecoveryCreditFailure() {
   for (unsigned i = 0; i < 7; ++i) progress.finish(false);
   const auto active = [] { return false; };
   // A genuinely outstanding old send still prevents the generation switch.
-  Check(!progress.wait(submitted, std::chrono::steady_clock::now() + 2ms, active));
-  Check(submitted == 8 && progress.completed.load() == 7);
-  progress.finish(true);
+  spatial_transport::MatSendTrace trace;
+  spatial_transport::MatSendBuffers<std::vector<uint8_t>> buffers;
+  buffers.prepare(MAT_LIVE_PACKET);
+  auto packet = buffers.take(7);
+  const auto *owned = packet.data();
+  std::promise<void> entered_send, release_send;
+  auto resume = release_send.get_future();
+  std::thread sender([&, packet = std::move(packet)]() mutable {
+    trace.mark(7, spatial_transport::MatSendStage::data_udp);
+    entered_send.set_value();
+    resume.wait(); // Hold this packet in the UDP send stage until the producer times out.
+    buffers.give_back(7, std::move(packet));
+    trace.mark(7, spatial_transport::MatSendStage::completed);
+    progress.finish(true);
+  });
+  entered_send.get_future().wait();
+  const bool timed_out = !progress.wait(submitted, std::chrono::steady_clock::now() + 60ms, active);
+  const auto blocked = trace.position.load();
+  const auto completed_at_timeout = progress.completed.load();
+  release_send.set_value();
+  sender.join();
+  Check(timed_out && (blocked >> 3) == 7 && std::string_view(trace.stage_name(blocked)) == "data_udp");
+  Check(submitted == 8 && completed_at_timeout == 7 && buffers.slots[7 % buffers.count].data() == owned);
   Check(progress.wait(submitted, std::chrono::steady_clock::now(), active));
   MAT_AUDIO_RECOVERY attempt {};
   attempt.domain = 7; attempt.serverPort = 53000; attempt.token[15] = 1;
@@ -257,6 +307,56 @@ struct MockClient {
     if (packets++ >= 4) Check(MatLivePlaybackPush(receiver, bytes, n) >= 0);
   }
 };
+static void SlowDiagnosticSink() {
+  using namespace std::chrono_literals;
+  std::promise<void> writing;
+  std::atomic<bool> resumed { false };
+  std::vector<int> written;
+  {
+    spatial_audio::MatAsyncLog<int, 2> log([&](int value) {
+      if (value == -1) {
+        writing.set_value();
+        std::this_thread::sleep_for(300ms);
+        resumed = true;
+      }
+      written.push_back(value);
+    });
+    log.post(0, -1);
+    writing.get_future().wait();
+    log.post(1, -2, true);
+    log.post(1, -3, true);
+    uint8_t key[16] {};
+    spatial_transport::LiveSession session;
+    session.profile = { 721, 1 };
+    auto source = std::make_unique<TestSource>();
+    source->limit = 24;
+    session.source = std::move(source);
+    unsigned cycles_while_stalled = 0, observed = 0;
+    std::chrono::steady_clock::time_point last_cycle;
+    std::chrono::microseconds longest_gap {};
+    MockClient client(session.profile, key);
+    auto emit = [&](const uint8_t *bytes, size_t length) {
+      client.push(bytes, length);
+      if (client.received != observed) {
+        const auto now = std::chrono::steady_clock::now();
+        if (observed) longest_gap = (std::max)(longest_gap, std::chrono::duration_cast<std::chrono::microseconds>(now - last_cycle));
+        observed = client.received;
+        last_cycle = now;
+      }
+      if (!resumed) cycles_while_stalled = client.received;
+      if (client.received < 8) log.post(0, int(client.packets));
+    };
+    spatial_transport::live_session(session, key, sizeof(key), emit,
+      [](auto delay) { std::this_thread::sleep_for(delay); }, [] { return false; });
+    Check(client.received == 24 && client.ends == 1 && cycles_while_stalled >= 8 && cycles_while_stalled < 24 && resumed);
+    Check(longest_gap < 60ms);
+    std::cout << "slowLoggerMs=300 cycles=" << observed << " cyclesWhileStalled=" << cycles_while_stalled
+              << " maxCycleGapUs=" << longest_gap.count() << '\n';
+  }
+  Check(written.size() == 3 && written.front() == -1 && written[1] > 400 && written.back() == -2);
+  std::cout << "PASS audio continued across 300ms slow logger, coalesced stats and preserved first fault\n";
+}
+
 // Use the production DESCRIBE scheduler, socket watcher and lease on loopback.
 static void DescribePreparation() {
   namespace asio = boost::asio;
@@ -547,6 +647,8 @@ main() {
     DescribePreparation();
     SourceGenerationChange();
     SendProgressContracts();
+    StopWithOutstandingPackets();
+    SlowDiagnosticSink();
     RecoveryCreditFailure();
     RecoveryContracts();
   RecoveryV2Contracts();

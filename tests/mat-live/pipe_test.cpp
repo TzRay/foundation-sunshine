@@ -475,6 +475,11 @@ DeliveryLeaseFailure(bool expireWrite = false) {
     const auto cancelled = GetTickCount64();
     while (!restores && GetTickCount64() - cancelled < 1000) Sleep(1);
     CheckPipe(restores == 1, "Blocked write was not cancelled before its 2-second timeout");
+    if (expireWrite) {
+      std::lock_guard lock(shared.mutex);
+      CheckPipe(std::string_view(shared.budget_reason) == "pipe_write_age" && shared.budget_age_ticks > 0,
+        "Blocked write lost its original diagnostic stage or age");
+    }
     CloseHandle(client);
     client = INVALID_HANDLE_VALUE;
     open();

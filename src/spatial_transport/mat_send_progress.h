@@ -7,6 +7,20 @@
 #include <mutex>
 
 namespace spatial_transport {
+  enum class MatSendStage : uint64_t { idle, dequeued, data_udp, fec_encode, fec_udp, completed };
+
+  struct MatSendTrace {
+    std::atomic<uint64_t> position { 0 };
+
+    void mark(uint64_t ordinal, MatSendStage stage) {
+      position.store((ordinal << 3) | uint64_t(stage), std::memory_order_relaxed);
+    }
+    static const char *stage_name(uint64_t position) {
+      constexpr const char *names[] = { "idle", "dequeued", "data_udp", "fec_encode", "fec_udp", "completed" };
+      return names[position & 7];
+    }
+  };
+
   // One producer and the shared audio sender. Counter publication and waiting
   // use the same mutex so a completion cannot be lost between check and sleep.
   class MatSendProgress {

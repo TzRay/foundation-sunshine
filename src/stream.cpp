@@ -7,6 +7,8 @@
 #include "spatial_transport/mat_live_session.h"
 #include "spatial_audio/mat_pipe_recovery.h"
 #include "spatial_transport/mat_send_progress.h"
+#include "spatial_transport/mat_send_buffers.h"
+#include "spatial_audio/mat_async_log.h"
 #include "spatial_transport/mat_audio_recovery.h"
 
 #include <algorithm>
@@ -191,6 +193,52 @@ namespace stream {
   }
 
   namespace {
+    using mat_send_stage = spatial_transport::MatSendStage;
+
+    struct mat_window_t {
+      uint64_t session, cycles, read, late, group, credit, send, queue;
+    };
+    struct mat_fault_t {
+      uint64_t session, epoch, required, submitted, dequeued, completed, sender, oldest_us;
+      const char *stage;
+      char detail[192] {};
+    };
+    struct mat_auth_t { uint64_t session, epoch; };
+    struct mat_socket_error_t { char detail[160] {}; };
+    struct mat_priority_t { bool sender, active; unsigned long error; };
+    using mat_log_event = std::variant<mat_window_t, mat_fault_t, mat_auth_t, mat_socket_error_t, mat_priority_t>;
+    void write_mat_event(const mat_window_t &v) {
+      BOOST_LOG(info) << "MAT delivery session=" << v.session << " cycles=" << v.cycles
+                      << " sourceReadMaxUs=" << v.read << " pacingLateMaxUs=" << v.late << " groupMaxUs=" << v.group
+                      << " creditMaxUs=" << v.credit << " sendMaxUs=" << v.send << " queueMaxUs=" << v.queue;
+    }
+    void write_mat_event(const mat_fault_t &v) {
+      BOOST_LOG(error) << "Live MAT stopped: " << v.detail << " session=" << v.session << " epoch=" << v.epoch
+                       << " stage=" << v.stage << " required=" << v.required << " submitted=" << v.submitted
+                       << " dequeued=" << v.dequeued << " sent=" << v.completed << " outstanding=" << v.submitted - v.completed
+                       << " queueDepth=" << v.submitted - v.dequeued << " oldestAgeUs=" << v.oldest_us
+                       << " senderPacket=" << (v.sender >> 3) << " senderRtpSeq=" << uint16_t(v.sender >> 3)
+                       << " senderStage=" << spatial_transport::MatSendTrace::stage_name(v.sender);
+    }
+    void write_mat_event(const mat_auth_t &v) {
+      BOOST_LOG(info) << "MAT live packets authenticated with AES-128-GCM / counter64 session=" << v.session << " epoch=" << v.epoch;
+    }
+    void write_mat_event(const mat_socket_error_t &v) {
+      BOOST_LOG(error) << "Broadcast MAT audio failed " << v.detail;
+    }
+    void write_mat_event(const mat_priority_t &v) {
+      BOOST_LOG(info) << "MAT " << (v.sender ? "sender" : "pacing") << " MMCSS Pro Audio: active=" << v.active << " error=" << v.error;
+    }
+    struct mat_log_t {
+      spatial_audio::MatAsyncLog<mat_log_event, std::variant_size_v<mat_log_event> + 1> worker {
+        [](const mat_log_event &event) { std::visit([](const auto &v) { write_mat_event(v); }, event); }
+      };
+      void post(const mat_log_event &event) {
+        auto priority = std::get_if<mat_priority_t>(&event);
+        worker.post(event.index() + (priority && priority->sender), event, std::holds_alternative<mat_fault_t>(event));
+      }
+    };
+
     boost::atomic_flag global_cancel_pending = BOOST_ATOMIC_FLAG_INIT;
 
     std::uint32_t
@@ -710,9 +758,11 @@ namespace stream {
 
       audio_fec_packet_t fec_packet;
       spatial_transport::MatSendProgress mat_progress;
+      spatial_transport::MatSendBuffers<audio::buffer_t> mat_buffers;
+      std::unique_ptr<mat_log_t> mat_log;
+      spatial_transport::MatSendTrace mat_sender;
       spatial_transport::MatAudioRecovery recovery;
       std::atomic<uint64_t> mat_dequeued { 0 };
-      std::atomic<int64_t> mat_send_started_ms { 0 }, mat_send_completed_ms { 0 };
       std::atomic_bool mat_send_failed { false };
       std::array<std::atomic<int64_t>, 4> mat_enqueued_us {};
       std::atomic<uint64_t> mat_queue_max_us { 0 }, mat_send_max_us { 0 }, mat_send_calls { 0 };
@@ -4289,10 +4339,17 @@ namespace stream {
         BOOST_LOG(debug) << "Dropping an audio packet of a session that has ended"sv;
         continue;
       }
-      if (session->config.audio.codec == audio::CODEC_MAT_LIVE && session->audio.recovery.suspended.load()) {
+      const bool live_mat = session->config.audio.codec == audio::CODEC_MAT_LIVE;
+      const auto ordinal = live_mat ? session->audio.mat_dequeued.fetch_add(1, std::memory_order_relaxed) : 0;
+      const auto mark_stage = [&](mat_send_stage stage) {
+        if (live_mat) session->audio.mat_sender.mark(ordinal, stage);
+      };
+      mark_stage(mat_send_stage::dequeued);
+      if (live_mat && session->audio.recovery.suspended.load()) {
         // Only this session's old generation is discarded. Complete its credit
         // before the audio owner resets FEC/peer state; other sessions keep sending.
-        session->audio.mat_dequeued.fetch_add(1, std::memory_order_relaxed);
+        session->audio.mat_buffers.give_back(ordinal, std::move(packet_data));
+        mark_stage(mat_send_stage::completed);
         session->audio.mat_progress.finish(true);
         continue;
       }
@@ -4330,17 +4387,14 @@ namespace stream {
       auto &shards_p = session->audio.shards_p;
 
       // 检查客户端是否启用了音频加密
-      const bool live_mat = session->config.audio.codec == audio::CODEC_MAT_LIVE;
 #ifdef _WIN32
       if (live_mat && !mat_send_priority) {
         mat_send_priority.emplace();
-        BOOST_LOG(info) << "MAT sender MMCSS Pro Audio: active=" << mat_send_priority->active()
-                        << " error=" << mat_send_priority->error();
+        session->audio.mat_log->post(mat_priority_t { true, mat_send_priority->active(), mat_send_priority->error() });
       }
 #endif
       if (live_mat) {
-        const auto dequeued = session->audio.mat_dequeued.fetch_add(1, std::memory_order_relaxed);
-        const auto queued_at = session->audio.mat_enqueued_us[dequeued % 4].load(std::memory_order_acquire);
+        const auto queued_at = session->audio.mat_enqueued_us[ordinal % 4].load(std::memory_order_acquire);
         mat_max(session->audio.mat_queue_max_us, uint64_t((std::max)(int64_t(0), steady_now_us() - queued_at)));
       }
       const auto record_mat_send = [&](int64_t began) {
@@ -4360,7 +4414,6 @@ namespace stream {
                         << ", will " << (audio_encryption_enabled ? "ENCRYPT" : "NOT encrypt") << " audio data";
       }
 
-      if (sequenceNumber == 0 && live_mat) BOOST_LOG(info) << "MAT live packets authenticated with AES-128-GCM / counter64";
       size_t plaintext_size = packet_data.size();
 
       // 验证 cipher 是否已初始化
@@ -4393,7 +4446,7 @@ namespace stream {
         break;
       }
 
-      BOOST_LOG(verbose) << "Audio [seq "sv << sequenceNumber << ", pts "sv << timestamp << "] ::  send..."sv;
+      if (!live_mat) BOOST_LOG(verbose) << "Audio [seq "sv << sequenceNumber << ", pts "sv << timestamp << "] ::  send..."sv;
 
       audio_packet.rtp.sequenceNumber = util::endian::big(sequenceNumber);
       audio_packet.rtp.timestamp = util::endian::big(timestamp);
@@ -4418,11 +4471,10 @@ namespace stream {
           session->localAddress,
         };
         const bool peer_known = session->audio.peer.port() != 0;
-        if (live_mat) session->audio.mat_send_started_ms.store(steady_now_ms(), std::memory_order_relaxed);
+        mark_stage(mat_send_stage::data_udp);
         const auto send_began = live_mat ? steady_now_us() : 0;
         const bool audio_sent = peer_known && platf::send(send_info);
         record_mat_send(send_began);
-        if (live_mat) session->audio.mat_send_completed_ms.store(steady_now_ms(), std::memory_order_relaxed);
         if (audio_sent) {
           note_measured_send(session, sizeof(audio_packet) + static_cast<std::uint64_t>(bytes));
         }
@@ -4440,6 +4492,7 @@ namespace stream {
 
         // generate parity shards at the end of the FEC block
         if ((sequenceNumber + 1) % RTPA_DATA_SHARDS == 0) {
+          mark_stage(mat_send_stage::fec_encode);
           reed_solomon_encode(rs.get(), shards_p.begin(), RTPA_TOTAL_SHARDS, bytes);
 
           for (auto x = 0; x < RTPA_FEC_SHARDS; ++x) {
@@ -4456,11 +4509,10 @@ namespace stream {
               session->audio.peer.port(),
               session->localAddress,
             };
-            if (live_mat) session->audio.mat_send_started_ms.store(steady_now_ms(), std::memory_order_relaxed);
+            mark_stage(mat_send_stage::fec_udp);
             const auto parity_began = live_mat ? steady_now_us() : 0;
             const bool parity_sent = peer_known && platf::send(send_info);
             record_mat_send(parity_began);
-            if (live_mat) session->audio.mat_send_completed_ms.store(steady_now_ms(), std::memory_order_relaxed);
             if (parity_sent) {
               note_measured_send(session, sizeof(fec_packet) + static_cast<std::uint64_t>(bytes));
             }
@@ -4468,18 +4520,25 @@ namespace stream {
               perf::record_audio_send_failure(session->launch_session_id, true);
               if (audio::is_mat_codec(session->config.audio.codec)) session->audio.mat_send_failed.store(true);
             }
-            BOOST_LOG(verbose) << "Audio FEC ["sv << (sequenceNumber & ~(RTPA_DATA_SHARDS - 1)) << ' ' << x << "] ::  send..."sv;
+            if (!live_mat) BOOST_LOG(verbose) << "Audio FEC ["sv << (sequenceNumber & ~(RTPA_DATA_SHARDS - 1)) << ' ' << x << "] ::  send..."sv;
           }
         }
       }
       catch (const std::exception &e) {
-        BOOST_LOG(error) << "Broadcast audio failed "sv << e.what();
+        if (live_mat) {
+          mat_socket_error_t fault {};
+          std::string_view(e.what()).copy(fault.detail, sizeof(fault.detail) - 1);
+          session->audio.mat_log->post(fault);
+        } else {
+          BOOST_LOG(error) << "Broadcast audio failed "sv << e.what();
+        }
         if (audio::is_mat_codec(session->config.audio.codec)) session->audio.mat_send_failed.store(true);
         if (!live_mat) std::this_thread::sleep_for(100ms);
       }
       if (live_mat) {
-        const auto completed = session->audio.mat_progress.completed.load(std::memory_order_relaxed) + 1;
-        session->audio.mat_progress.finish(completed % 4 == 0 || session->audio.mat_send_failed.load());
+        session->audio.mat_buffers.give_back(ordinal, std::move(packet_data));
+        mark_stage(mat_send_stage::completed);
+        session->audio.mat_progress.finish((ordinal + 1) % 4 == 0 || session->audio.mat_send_failed.load());
       }
     }
 
@@ -4738,6 +4797,7 @@ namespace stream {
       util::endian::big(session->config.audio.mat_live_recovery == 2 ? session->config.audio.mat_live->ssrc : uint32_t(0));
     session->audio.mat_progress.reset_after_drain(submitted);
     session->audio.mat_dequeued.store(0);
+    session->audio.mat_sender.mark(0, mat_send_stage::idle);
     session->audio.mat_send_failed.store(false);
     session->audio.mat_send_calls.store(0);
     session->audio.mat_send_max_us.store(0);
@@ -4888,11 +4948,12 @@ namespace stream {
     if (session->config.audio.codec == audio::CODEC_MAT_LIVE) {
       // MAT bypasses audio::capture(), which normally raises the capture
       // thread priority. Its pipe reads and 20 ms pacing have the same deadline.
+      session->audio.mat_log = std::make_unique<mat_log_t>();
+      session->audio.mat_buffers.prepare(MAT_LIVE_PACKET);
       platf::adjust_thread_priority(platf::thread_priority_e::critical);
 #ifdef _WIN32
       platf::mmcss_audio_t audio_priority;
-      BOOST_LOG(info) << "MAT pacing MMCSS Pro Audio: active=" << audio_priority.active()
-                      << " error=" << audio_priority.error();
+      session->audio.mat_log->post(mat_priority_t { false, audio_priority.active(), audio_priority.error() });
 #endif
       auto shutdown = session->mail->event<bool>(mail::shutdown);
       auto packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
@@ -4912,13 +4973,23 @@ namespace stream {
         const auto queue_max = session->audio.mat_queue_max_us.exchange(0);
         status.record_timing("send", sends, send_max, session->audio.mat_send_over_10ms.exchange(0), session->audio.mat_send_over_60ms.exchange(0));
         status.record_timing("send_queue", d.samples * 4, queue_max);
-        BOOST_LOG(info) << "MAT delivery session=" << session->launch_session_id << " cycles=" << d.cycles
-                        << " sourceReadMaxUs=" << d.read_max_us << " pacingLateMaxUs=" << d.late_max_us
-                        << " groupMaxUs=" << d.group_max_us << " creditMaxUs=" << credit_max_us
-                        << " sendMaxUs=" << send_max << " queueMaxUs=" << queue_max;
+        session->audio.mat_log->post(mat_window_t { session->launch_session_id, d.cycles, d.read_max_us,
+          d.late_max_us, d.group_max_us, credit_max_us, send_max, queue_max });
         credit_samples = credit_max_us = credit_over_10ms = credit_over_60ms = 0;
       };
+      const auto capture_fault = [&](const char *detail, uint64_t required) {
+        const auto *live = session->config.audio.mat_live.get();
+        const auto completed = session->audio.mat_progress.completed.load(std::memory_order_acquire);
+        const auto oldest = completed < submitted ? session->audio.mat_enqueued_us[completed % 4].load() : 0;
+        mat_fault_t fault { session->launch_session_id, live ? live->profile.epoch : 0, required, submitted,
+          session->audio.mat_dequeued.load(), completed, session->audio.mat_sender.position.load(),
+          oldest ? uint64_t((std::max)(int64_t(0), steady_now_us() - oldest)) : 0,
+          live ? live->diagnostics.stage : "prepare" };
+        std::string_view(detail).copy(fault.detail, sizeof(fault.detail) - 1);
+        session->audio.mat_log->post(fault);
+      };
       for (;;) {
+      bool captured_fault = false;
       try {
         spatial_audio::require(bool(session->config.audio.mat_live), "Missing native MAT source lease");
         session->config.audio.mat_live->report = report;
@@ -4941,24 +5012,27 @@ namespace stream {
           credit_over_60ms += elapsed >= 60000;
           spatial_audio::require(!cancelled(), "Live MAT broadcast cancelled");
           if (!ready) {
-              const auto now = steady_now_ms();
-              BOOST_LOG(::error) << "MAT broadcast timeout: required=" << minimum << " submitted=" << submitted
-                               << " dequeued=" << session->audio.mat_dequeued.load() << " sent=" << session->audio.mat_progress.completed.load()
-                               << " dequeueAgeMs=" << now - session->last_audio_activity_ms.load()
-                               << " sendStartAgeMs=" << now - session->audio.mat_send_started_ms.load()
-                               << " sendEndAgeMs=" << now - session->audio.mat_send_completed_ms.load();
-              throw std::runtime_error("Live MAT broadcast deadline");
+            capture_fault("Live MAT broadcast deadline", minimum);
+            captured_fault = true;
+            throw std::runtime_error("Live MAT broadcast deadline");
           }
           spatial_audio::require(!session->audio.mat_send_failed.load(), "Live MAT UDP send failed");
         };
         const auto emit = [&](const uint8_t *data, size_t n) {
           spatial_audio::require(!cancelled(), "Live MAT cancelled");
           if (submitted >= 4) acknowledged(submitted - 3);
-          audio::buffer_t packet(n);
+          auto packet = session->audio.mat_buffers.take(submitted);
+          spatial_audio::require(packet.size() == n, "Invalid MAT send slot");
           std::memcpy(packet.begin(), data, n);
           session->config.audio.mat_live->diagnostics.stage = "send-queue";
           session->audio.mat_enqueued_us[submitted % 4].store(steady_now_us(), std::memory_order_release);
-          spatial_audio::require(packets->try_raise(session, std::move(packet)), "Live MAT send queue full/stopped");
+          if (!packets->try_raise(session, std::move(packet))) {
+            session->audio.mat_buffers.give_back(submitted, std::move(packet));
+            throw std::runtime_error("Live MAT send queue full/stopped");
+          }
+          if (submitted == 0) {
+            session->audio.mat_log->post(mat_auth_t { session->launch_session_id, session->config.audio.mat_live->profile.epoch });
+          }
           ++submitted;
         };
         const auto wait = [&](std::chrono::nanoseconds delay) {
@@ -4979,9 +5053,9 @@ namespace stream {
         }
         else {
           const auto *live = session->config.audio.mat_live.get();
+          if (!captured_fault) capture_fault(e.what(), 0);
           if (live) report(live->diagnostics);
           spatial_audio::mat_live_status.failed(e.what(), live ? live->diagnostics.stage : "prepare");
-          BOOST_LOG(::error) << "Live MAT stopped: " << e.what();
         }
         bool recovered = false;
         do {

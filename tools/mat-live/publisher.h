@@ -1,5 +1,6 @@
 #pragma once
 #include "process_helpers.h"
+#include "capture_log.h"
 #include "../../src/spatial_audio/native_mat_guard.h"
 #include "../../src/spatial_audio/mat_capture_protocol.h"
 #include "../../src/spatial_audio/mat_pipe_io.h"
@@ -18,14 +19,33 @@ using spatial_audio::require;
 struct Cycle {
   std::array<uint8_t, MAT_WIRE_CYCLE> bytes;
   uint64_t qpc;
+  Cycle() = default;
+  Cycle(uint64_t ticks, std::span<const BYTE> first, std::span<const BYTE> second): qpc(ticks) {
+    std::memcpy(bytes.data(), first.data(), first.size());
+    std::memcpy(bytes.data() + first.size(), second.data(), second.size());
+  }
 };
 struct Shared {
+  mat_capture_log::Log log;
   std::mutex mutex;
   std::condition_variable changed;
   std::deque<Cycle> queue;
   bool failed = false, ended = false, playing = false, ready = false;
   // Delivery failure belongs to one pipe lease, not the native source.
   bool lease_failed = false;
+  const char *budget_reason = "none";
+  uint64_t budget_depth = 0, budget_age_ticks = 0;
+  // Caller holds mutex. Capture the first decision, before recovery clears the queue.
+  void fail_budget(const char *reason, uint64_t captured, uint64_t now) {
+    if (lease_failed) return;
+    budget_reason = reason;
+    budget_depth = queue.size();
+    if (!queue.empty()) captured = (std::min)(captured, queue.front().qpc);
+    budget_age_ticks = now > captured ? now - captured : 0;
+    lease_failed = true;
+    playing = false;
+    changed.notify_all();
+  }
   // Four queued cycles, the incoming cycle, and three more during the former
   // 60 ms grace period. The ring reader stores this bounded burst without waiting.
   static constexpr size_t max_lease_cycles = 8;
@@ -179,9 +199,8 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
       const auto report = [&](bool final = false) {
         const auto now = GetTickCount64();
         if (!write_samples || (!final && now - reported < 5000)) return;
-        printf("LEASE_DELIVERY_TIMING publisher=%lu sourceEpoch=%llu cycles=%llu windowSamples=%llu writeMaxUs=%llu writeOver10Ms=%llu writeOver60Ms=%llu queueWaitMaxUs=%llu sourceAgeMaxUs=%llu final=%u\n",
-          GetCurrentProcessId(), descriptor.epoch, sequence, write_samples, write_max_us, write_over_10ms, write_over_60ms,
-          queue_wait_max_us, source_age_max_us, unsigned(final));
+        shared.log.post(mat_capture_log::Pipe { GetCurrentProcessId(), descriptor.epoch, sequence, write_samples,
+          write_max_us, write_over_10ms, write_over_60ms, queue_wait_max_us, source_age_max_us, final });
         write_samples = write_max_us = write_over_10ms = write_over_60ms = queue_wait_max_us = source_age_max_us = 0;
         reported = now;
       };
@@ -249,7 +268,7 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
           shared.changed.notify_all();
         }
         lease_started = GetTickCount64();
-        printf("LEASE_PLAY publisher=%lu encoder=0x%llx\n", GetCurrentProcessId(), descriptor.encoder);
+        shared.log.post(mat_capture_log::Play { GetCurrentProcessId(), descriptor.encoder });
         uint64_t last_capture_qpc = 0;
         LeaseDigest digest;
         while (!interrupted) {
@@ -270,8 +289,7 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
               shared.changed.notify_all();
             }
             report(true);
-            printf("LEASE_RESTART publisher=%lu encoder=0x%llx previousCycles=%llu routeRetained=1\n",
-              GetCurrentProcessId(), descriptor.encoder, sequence);
+            shared.log.post(mat_capture_log::Restart { GetCurrentProcessId(), descriptor.encoder, sequence });
             restarting = true;
             break;
           }
@@ -312,10 +330,9 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
             std::lock_guard lock(shared.mutex);
             // Also bound the cycle already removed from the queue for writing.
             // This callback cancels and joins a pending write before lease close.
-            if (!end && shared.too_old(cycle.qpc, Qpc())) {
-              shared.lease_failed = true;
-              shared.playing = false;
-              shared.changed.notify_all();
+            const auto now = Qpc();
+            if (!end && shared.too_old(cycle.qpc, now)) {
+              shared.fail_budget("pipe_write_age", cycle.qpc, now);
             }
             return shared.failed || shared.lease_failed;
           };
@@ -341,7 +358,9 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
               ++shared.acknowledged_leases;
               shared.delivered_sha256 = sha;
             }
-            printf("LEASE_END_ACK cycles=%llu sha256=%s\n", sequence, sha.c_str());
+            mat_capture_log::End event { sequence };
+            sha.copy(event.sha, sizeof(event.sha) - 1);
+            shared.log.post(event);
             break;
           }
           digest.update(cycle.bytes.data(), cycle.bytes.size());
@@ -352,7 +371,17 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
         } while (restarting && !interrupted);
       }
       catch (const std::exception &e) {
-        printf("LEASE_CLOSED %s stage=%s cycles=%llu elapsedMs=%llu\n", e.what(), stage, sequence, lease_started ? GetTickCount64() - lease_started : 0);
+        mat_capture_log::Closed event { stage, "none", sequence, lease_started ? GetTickCount64() - lease_started : 0, 0, 0 };
+        std::string_view(e.what()).copy(event.detail, sizeof(event.detail) - 1);
+        {
+          std::lock_guard lock(shared.mutex);
+          if (lease_started && shared.lease_failed) {
+            event.reason = shared.budget_reason;
+            event.depth = shared.budget_depth;
+            if (descriptor.qpc_hz) event.oldest_us = shared.budget_age_ticks * 1000000 / descriptor.qpc_hz;
+          }
+        }
+        shared.log.post(event);
       }
       report(true);
       {
@@ -360,8 +389,8 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
         shared.playing = false;
         shared.queue.clear();
         shared.changed.notify_all();
-        printf("LEASE_QUEUE_STATS waits=%llu maxWaitMs=%llu waitsOver10Ms=%llu peakQueue=%zu\n",
-          shared.consumer_waits, shared.consumer_wait_max_ms, shared.consumer_wait_over_10ms, shared.queue_peak);
+        shared.log.post(mat_capture_log::Queue { shared.consumer_waits, shared.consumer_wait_max_ms,
+          shared.consumer_wait_over_10ms, shared.queue_peak });
       }
       CancelIoEx(pipe, nullptr);
       DisconnectNamedPipe(pipe);

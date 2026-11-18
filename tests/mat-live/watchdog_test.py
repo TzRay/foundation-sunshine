@@ -78,7 +78,7 @@ def main():
             assert child.returncode == 1 and elapsed < 5 and 'success=0' in stdout and 'ended=0 decodeCalls=0' in stdout
             stderr = (args.output / (mode + '.stderr')).read_text()
             if mode in ('missing-end', 'missing-tail'):
-                assert 'MAT validated input timed out' in stderr
+                assert 'MAT first failure: stage=validated_input_timeout ' in stderr
             elif mode == 'sink-stall':
                 assert 'sink playhead stalled' in stderr
             elif mode == 'route-loss':

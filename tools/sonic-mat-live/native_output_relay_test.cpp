@@ -7,6 +7,10 @@ template<class F> static void rejects(F action, const char *why) {
   try { action(); } catch (const std::runtime_error &) { failed = true; }
   check(failed, why);
 }
+static NativeCycleView view(const Cycle &cycle) {
+  std::span<const BYTE> bytes(cycle.bytes);
+  return {cycle.qpc, bytes.first(spatial_audio::process_bytes), bytes.last(spatial_audio::process_bytes)};
+}
 static void publish_burst() {
   Shared pipe;
   pipe.ready = pipe.playing = true;
@@ -20,7 +24,7 @@ static void publish_burst() {
   pipe.max_cycle_age_ticks = uint64_t(hz.QuadPart) * Shared::max_native_age_ms / 1000;
   const auto publish = [&](size_t n) {
     expected[n].qpc = Qpc();
-    relay.publish(pipe, expected[n]);
+    relay.publish(pipe, view(expected[n]));
   };
   // The fifth cycle must be retained without a reader wait, even before any
   // consumer exists. The consumer then resumes after a short scheduling pause.
@@ -65,17 +69,17 @@ static void publish_blocked_or_closed() {
   blocked.ready = blocked.playing = true;
   blocked.queue.resize(Shared::max_lease_cycles);
   const auto began = GetTickCount64();
-  relay.publish(blocked, cycle);
+  relay.publish(blocked, view(cycle));
   const auto waited = GetTickCount64() - began;
   check(waited < 50 && blocked.lease_failed && !blocked.playing && !blocked.failed && blocked.ready &&
     blocked.queue.size() == Shared::max_lease_cycles, "overload must invalidate only the lease without blocking or dropping queued audio");
   ++cycle.qpc;
-  relay.publish(blocked, cycle);
+  relay.publish(blocked, view(cycle));
   check(blocked.cycles == 2 && !blocked.failed, "native source must continue after delivery overload");
 
   Shared closed;
   closed.ready = true;
-  relay.publish(closed, cycle);
+  relay.publish(closed, view(cycle));
   check(closed.queue.empty(), "a closed lease must not receive the waiting cycle");
 }
 static void publish_age_budget() {
@@ -93,8 +97,8 @@ static void publish_age_budget() {
       pipe.queue.push_back(cycle);
       cycle.qpc = Qpc();
     }
-    relay.publish(pipe, cycle);
-    check(pipe.lease_failed && !pipe.failed && pipe.ready && pipe.queue.size() == size_t(queued),
+    relay.publish(pipe, view(cycle));
+    check(pipe.lease_failed && std::string_view(pipe.budget_reason) == (queued ? "queued_age" : "incoming_age") && !pipe.failed && pipe.ready && pipe.queue.size() == size_t(queued),
       "old incoming/queued cycles must expire the lease before the capacity limit");
   }
 }
@@ -128,7 +132,7 @@ int main() {
     check(!exact.accept(record, first), "first half must remain pending");
     advance();
     const auto cycle = exact.accept(record, second);
-    check(cycle && cycle->bytes == bytes && cycle->qpc == 110 && exact.partial_bytes() == 0 && exact.skipped_bytes() == 0, "exact bytes and native completion clock");
+    check(cycle && std::ranges::equal(cycle->first, first) && std::ranges::equal(cycle->second, second) && cycle->qpc == 110 && exact.partial_bytes() == 0 && exact.skipped_bytes() == 0, "exact bytes and native completion clock");
     advance();
     rejects([&] { exact.accept(record, second); }, "must not resync after damage");
     NativeOutputRelay partial;
@@ -137,7 +141,16 @@ int main() {
     advance();
     check(!partial.accept(record, first), "aligned first half");
     advance();
-    check(partial.accept(record, second)->bytes == bytes, "partial start keeps first complete cycle intact");
+    Shared output;
+    output.playing = true;
+    output.play_qpc = record.qpc; // PLAY arrived between the two halves.
+    auto complete = partial.accept(record, second);
+    partial.publish(output, *complete);
+    check(output.queue.size() == 1 && output.queue.front().bytes == bytes, "PLAY between halves keeps first eligible cycle intact");
+    output.playing = false;
+    output.queue.clear();
+    partial.publish(output, *complete);
+    check(output.cycles == 2 && output.queue.empty(), "idle keeps heartbeat without materializing a cycle");
     advance();
     ++record.wrapper;
     rejects([&] { partial.accept(record, first); }, "never concatenate different native renderers");

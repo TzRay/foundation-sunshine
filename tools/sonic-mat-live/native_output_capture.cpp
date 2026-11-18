@@ -8,13 +8,12 @@
 #include "../../src/platform/windows/mmcss_audio.h"
 #include <fstream>
 
-static void prioritize_delivery(const char *role, const platf::mmcss_audio_t &task) {
+static void prioritize_delivery(mat_capture_log::Log &log, bool pipe, const platf::mmcss_audio_t &task) {
   // These application threads drain the native callback ring and feed the
   // host. Keep their bounded queues draining under competing application load.
   const bool raised = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != FALSE;
   const DWORD error = raised ? ERROR_SUCCESS : GetLastError();
-  printf("NATIVE_DELIVERY_THREAD role=%s priority=%d error=%lu mmcss=%u mmcssError=%lu\n",
-    role, GetThreadPriority(GetCurrentThread()), error, unsigned(task.active()), task.error());
+  log.post(mat_capture_log::Priority { pipe, GetThreadPriority(GetCurrentThread()), error, task.active(), task.error() });
 }
 
 static bool original_entry(HANDLE process) {
@@ -83,23 +82,25 @@ int RunNativeOutput(int argc, wchar_t **argv) {
   uint64_t timing_samples = 0, callback_gap_max_us = 0, callback_gap_over_20ms = 0;
   uint64_t ring_age_max_us = 0, ring_age_over_60ms = 0, ring_peak = 0, reported = GetTickCount64();
   const auto microseconds = [&](uint64_t ticks) { return ticks / qpc_hz * 1000000 + ticks % qpc_hz * 1000000 / qpc_hz; };
+  auto checked = reported;
   const auto report_delivery = [&](bool final = false) {
     const auto now = GetTickCount64();
-    if (!timing_samples || (!final && now - reported < 5000)) return;
+    if (!timing_samples || (!final && now - checked < 5000)) return;
+    checked = now;
     size_t queue = 0, queue_peak = 0;
     uint64_t waits = 0, wait_max_ms = 0, wait_over_10ms = 0;
     {
       std::lock_guard lock(shared.mutex);
+      if (!final && !shared.playing && !ring_age_over_60ms && !callback_gap_over_20ms && now - reported < 60000) return;
       queue = shared.queue.size();
       queue_peak = shared.queue_peak;
       waits = shared.consumer_waits;
       wait_max_ms = shared.consumer_wait_max_ms;
       wait_over_10ms = shared.consumer_wait_over_10ms;
     }
-    // All formatting runs in this out-of-process reader, never in audiodg.
-    printf("NATIVE_DELIVERY_TIMING sourceEpoch=%llu records=%llu windowSamples=%llu callbackGapMaxUs=%llu callbackGapOver20Ms=%llu ringAgeMaxUs=%llu ringAgeOver60Ms=%llu ringPeak=%llu queue=%zu peakQueue=%zu consumerWaits=%llu consumerWaitMaxMs=%llu consumerWaitOver10Ms=%llu final=%u\n",
+    shared.log.post(mat_capture_log::Reader {
       source_epoch, written, timing_samples, callback_gap_max_us, callback_gap_over_20ms,
-      ring_age_max_us, ring_age_over_60ms, ring_peak, queue, queue_peak, waits, wait_max_ms, wait_over_10ms, unsigned(final));
+      ring_age_max_us, ring_age_over_60ms, ring_peak, queue, queue_peak, waits, wait_max_ms, wait_over_10ms, final });
     timing_samples = callback_gap_max_us = callback_gap_over_20ms = ring_age_max_us = ring_age_over_60ms = ring_peak = 0;
     reported = now;
   };
@@ -201,7 +202,7 @@ int RunNativeOutput(int argc, wchar_t **argv) {
       server = std::thread([&, pipe, descriptor, endpoint] {
         try {
           platf::mmcss_audio_t delivery_priority;
-          prioritize_delivery("pipe", delivery_priority);
+          prioritize_delivery(shared.log, true, delivery_priority);
           if (managed) {
             sonic_live::BedRoute route(endpoint);
             Serve(shared, pipe, descriptor, [&](bool opening) {
@@ -218,7 +219,7 @@ int RunNativeOutput(int argc, wchar_t **argv) {
       });
     }
     platf::mmcss_audio_t delivery_priority(live);
-    if (live) prioritize_delivery("reader", delivery_priority);
+    if (live) prioritize_delivery(shared.log, false, delivery_priority);
     const auto began = GetTickCount64();
     uint64_t stopped_at = 0;
     bool ready = false;

@@ -27,6 +27,10 @@ namespace display_device {
     NLOHMANN_DEFINE_TYPE_INTRUSIVE(topology_pair_t, initial, modified)
   };
 
+  // Older snapshots can name a destroyed VDD or a physical display that's only active in the initial topology.
+  bool
+  reconcile_primary_restore_targets(const topology_pair_t &topology, std::string &modified_primary, std::string &initial_primary);
+
   /**
    * @brief Contains the result after handling the configuration.
    * @see handle_device_topology_configuration

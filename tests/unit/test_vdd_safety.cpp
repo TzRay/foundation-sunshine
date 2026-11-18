@@ -54,6 +54,24 @@ namespace {
 
 }  // namespace
 
+TEST(VddPrimaryRestore, UsesOnlyTargetsPresentInEachTopology) {
+  const display_device::topology_pair_t topology { { { "physical" }, { "second" } }, { { "second" } } };
+  std::string modified = "destroyed-vdd", initial = "physical";
+  EXPECT_TRUE(display_device::reconcile_primary_restore_targets(topology, modified, initial));
+  EXPECT_TRUE(modified.empty());
+  EXPECT_EQ(initial, "physical");
+
+  modified = "physical";
+  initial.clear();  // A legacy snapshot with no separate pre-VDD primary.
+  EXPECT_TRUE(display_device::reconcile_primary_restore_targets(topology, modified, initial));
+  EXPECT_TRUE(modified.empty());
+  EXPECT_EQ(initial, "physical");
+
+  modified = "second";
+  EXPECT_FALSE(display_device::reconcile_primary_restore_targets(topology, modified, initial));
+  EXPECT_EQ(modified, "second");
+}
+
 TEST(VddCapability, ExposesStableStateNames) {
   using namespace display_device::vdd_capability;
 

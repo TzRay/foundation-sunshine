@@ -205,6 +205,16 @@ namespace display_device {
 
   }  // namespace
 
+  bool
+  reconcile_primary_restore_targets(const topology_pair_t &topology, std::string &modified_primary, std::string &initial_primary) {
+    if (modified_primary.empty() || is_device_found_in_active_topology(modified_primary, topology.modified)) return false;
+    if (initial_primary.empty() && is_device_found_in_active_topology(modified_primary, topology.initial)) {
+      initial_primary = modified_primary;
+    }
+    modified_primary.clear();
+    return true;
+  }
+
   std::unordered_set<std::string>
   remove_vdd_from_topology(active_topology_t &topology) {
     std::unordered_set<std::string> removed_device_ids;

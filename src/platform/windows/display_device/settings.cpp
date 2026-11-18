@@ -704,7 +704,6 @@ namespace display_device {
         BOOST_LOG(info) << "Removed VDD devices from persistent topology (VDD may have been destroyed)";
         data_modified = true;
         
-        if (all_removed_vdd_ids.count(data.original_primary_display)) data.original_primary_display.clear();
         if (all_removed_vdd_ids.count(data.initial_primary_display)) data.initial_primary_display.clear();
         // Clean up HDR states and display modes using the VDD IDs from topology removal
         // This works even after VDD is destroyed, since we got IDs before checking friendly_name
@@ -716,6 +715,10 @@ namespace display_device {
             BOOST_LOG(debug) << "Removed VDD from original_modes: " << vdd_id;
           }
         }
+      }
+
+      if (reconcile_primary_restore_targets(data.topology, data.original_primary_display, data.initial_primary_display)) {
+        data_modified = true;
       }
 
       const bool modified_topology_valid = is_topology_valid(data.topology.modified);
@@ -1312,6 +1315,8 @@ namespace display_device {
       );
     }
     
+    if (persistent_data->original_primary_display == vdd_id) persistent_data->original_primary_display.clear();
+
     // Remove VDD from HDR states (avoid trying to restore HDR for destroyed VDD)
     if (persistent_data->original_hdr_states.erase(vdd_id) > 0) {
       BOOST_LOG(debug) << "Removed VDD from original_hdr_states: " << vdd_id;
@@ -1342,6 +1347,8 @@ namespace display_device {
       std::replace(group.begin(), group.end(), old_id, new_id);
     }
     
+    if (persistent_data->original_primary_display == old_id) persistent_data->original_primary_display = new_id;
+
     // Replace VDD ID in HDR states map
     if (auto it = persistent_data->original_hdr_states.find(old_id); it != persistent_data->original_hdr_states.end()) {
       auto hdr_value = it->second;

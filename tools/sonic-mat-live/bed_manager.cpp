@@ -2,6 +2,7 @@
 // remains a separate, hash-pinned process with its existing pipe contract.
 #include "../../src/spatial_audio/mat_auto_source.h"
 #include "bed_source.h"
+#include "capture_runtime_hashes.h"
 #include "mat_endpoint.h"
 #include "mat_retry.h"
 #include "managed_capture.h"
@@ -362,7 +363,8 @@ RunBedManager(int argc, wchar_t **argv) {
         require(gone, "Old MAT manager has not stopped");
       }
       const auto image = fs::canonical(native_mat_guard::image(GetCurrentProcess()));
-      const auto worker = fs::canonical(image.parent_path() / L"sunshine-sonic-mat-worker.dll");
+      const auto packagedWorker = image.parent_path() / capture_worker_name;
+      const auto worker = fs::canonical(fs::exists(packagedWorker) ? packagedWorker : image.parent_path() / L"sunshine-sonic-mat-worker.dll");
       const auto imageHash = native_mat_guard::sha256(image), workerHash = native_mat_guard::sha256(worker);
       const auto installed = folder(FOLDERID_ProgramFiles) / L"SunshineSonicMatLive" / wide(imageHash);
       protect(installed);

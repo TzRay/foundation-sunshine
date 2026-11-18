@@ -1,5 +1,18 @@
 # Native sources to a dedicated MAT worker
 
+Windows packages bundle the publisher, tap, worker and MinHook notice under
+`tools/mat-capture`. Users enable MAT in the Web UI and apply the setting;
+Sunshine starts capture, requesting Windows elevation only when needed, and
+signals cooperative stop on shutdown. No user script or copied parameter is
+required. Automatic selection requires one unambiguous audiodg; unsupported
+components or ambiguous engines fail visibly, without changing endpoints or
+trying several engines. The following manual commands are developer diagnostics.
+
+Host builds bundle these components by default. For a MinGW-only build without
+Visual Studio, configure Sunshine with `-DSUNSHINE_BUILD_MAT_CAPTURE=OFF`.
+This omits the MAT build target and packaged capture files; normal Sunshine
+builds no longer invoke MSVC for MAT. Leave the option enabled to bundle capture.
+
 This opt-in tool captures pre-mix object passes and hands owned PCM/XYZ/gain to
 the dedicated native worker, then publishes complete IEC carrier cycles through
 the private live pipe. The selected UUYC/plugin route uses
@@ -107,7 +120,9 @@ mapping, route ownership, component compatibility, paired callbacks, dynamic-onl
 and 12 static + 2 dynamic IPC, source-clock IPC, private pipe lifecycle, native
 output binding/restoration, and byte-preserving native relay.
 The IPC tests run 1300 rounds with a FAKE worker and check exact type, PCM, gain,
-position and EOS. CI passes `-TestsOnly`; it never attaches to audiodg, loads a
+position and EOS. The pipe suite also checks automatic stop/owner exit and
+missing-installation failure; the package test stages files and checks embedded
+DLL identities. CI builds the runtime too; it never attaches to audiodg, loads a
 vendor encoder, starts a signal source or needs administrator privileges.
 `bed-probe` is an opt-in bounded native-encoder diagnostic; `bed-source-probe
 --endpoint <id|default>` plays one second of quiet per-channel tones and checks

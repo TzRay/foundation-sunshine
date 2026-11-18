@@ -67,7 +67,7 @@ namespace platf::dxgi {
     constexpr auto quality_vbr_rate_control = 4;
     constexpr DWORD vdd_borrow_encoder_acquire_timeout_ms = 16;
     constexpr auto vram_timing_telemetry_interval = std::chrono::seconds(5);
-    constexpr uint64_t vram_gpu_timing_sample_interval = 30;
+    constexpr uint64_t vram_gpu_timing_sample_interval = 31; // Rotate across all four HDR analysis phases.
     constexpr size_t vram_gpu_timing_max_pending = 8;
 
     struct timing_bucket_t {
@@ -340,6 +340,7 @@ namespace platf::dxgi {
       query_t after_dispatch;
       query_t before_copy;
       query_t after_copy;
+      query_t before_hdr;
       query_t end;
       bool cs_used = false;
       bool scratch_copy = false;
@@ -354,6 +355,7 @@ namespace platf::dxgi {
       timing_bucket_t dispatch;
       timing_bucket_t unbind;
       timing_bucket_t scratch_copy;
+      timing_bucket_t hdr_analysis;
       uint64_t cs_samples = 0;
       uint64_t draw_samples = 0;
       uint64_t direct_uav_samples = 0;
@@ -369,6 +371,7 @@ namespace platf::dxgi {
         dispatch.reset();
         unbind.reset();
         scratch_copy.reset();
+        hdr_analysis.reset();
         cs_samples = 0;
         draw_samples = 0;
         direct_uav_samples = 0;
@@ -717,8 +720,8 @@ namespace platf::dxgi {
         }
 
         // Release encoder mutex to allow capture code to reuse this image.
-        finish_gpu_timing_sample(gpu_timing, std::move(gpu_timing_sample));
         if (!release_capture_mutex()) {
+          finish_gpu_timing_sample(gpu_timing, std::move(gpu_timing_sample));
           return -1;
         }
         if (vram_timing_enabled) {
@@ -727,8 +730,9 @@ namespace platf::dxgi {
         }
 
         if (hdr_analysis_source) {
-          dispatch_hdr_analysis(hdr_analysis_source);
+          dispatch_hdr_analysis(hdr_analysis_source, gpu_timing);
         }
+        finish_gpu_timing_sample(gpu_timing, std::move(gpu_timing_sample));
       }
 
       return 0;
@@ -1616,12 +1620,14 @@ namespace platf::dxgi {
         UINT64 after_dispatch = 0;
         UINT64 before_copy = 0;
         UINT64 after_copy = 0;
+        UINT64 before_hdr = 0;
         UINT64 end = 0;
         const bool ready =
           device_ctx->GetData(sample.start.get(), &start, sizeof(start), 0) == S_OK &&
           device_ctx->GetData(sample.after_dispatch.get(), &after_dispatch, sizeof(after_dispatch), 0) == S_OK &&
           device_ctx->GetData(sample.before_copy.get(), &before_copy, sizeof(before_copy), 0) == S_OK &&
           device_ctx->GetData(sample.after_copy.get(), &after_copy, sizeof(after_copy), 0) == S_OK &&
+          (!sample.before_hdr || device_ctx->GetData(sample.before_hdr.get(), &before_hdr, sizeof(before_hdr), 0) == S_OK) &&
           device_ctx->GetData(sample.end.get(), &end, sizeof(end), 0) == S_OK;
         if (!ready) {
           break;
@@ -1629,6 +1635,7 @@ namespace platf::dxgi {
 
         if (!disjoint.Disjoint && disjoint.Frequency != 0) {
           gpu_timing_stats.total.add(gpu_delta_ms(start, end, disjoint.Frequency));
+          if (sample.before_hdr) gpu_timing_stats.hdr_analysis.add(gpu_delta_ms(before_hdr, end, disjoint.Frequency));
           if (sample.cs_used) {
             ++gpu_timing_stats.cs_samples;
             if (sample.direct_uav) {
@@ -1701,7 +1708,11 @@ namespace platf::dxgi {
                       << "/"sv << gpu_timing_stats.unbind.max_ms
                       << " scratch_copy_ms="sv << gpu_timing_stats.scratch_copy.min_ms
                       << "/"sv << gpu_timing_stats.scratch_copy.avg_ms()
-                      << "/"sv << gpu_timing_stats.scratch_copy.max_ms;
+                      << "/"sv << gpu_timing_stats.scratch_copy.max_ms
+                      << " hdr_analysis_samples="sv << gpu_timing_stats.hdr_analysis.samples
+                      << " hdr_analysis_ms="sv << gpu_timing_stats.hdr_analysis.min_ms
+                      << "/"sv << gpu_timing_stats.hdr_analysis.avg_ms()
+                      << "/"sv << gpu_timing_stats.hdr_analysis.max_ms;
       gpu_timing_stats.reset();
       gpu_timing_last_log = now;
     }
@@ -2464,12 +2475,17 @@ namespace platf::dxgi {
      * @param source Unified full-frame or snapshot analysis input.
      */
     void
-    dispatch_hdr_analysis(const HdrAnalysisSource &source) {
+    dispatch_hdr_analysis(const HdrAnalysisSource &source, gpu_timing_sample_t *timing) {
       if (!hdr_analysis_enabled || !source) return;
       if (hdr_analysis_pending) {
         // The GPU is already behind this analysis cadence. Drop the new sample
         // instead of queuing progressively older metadata or blocking capture.
         return;
+      }
+
+      if (timing) {
+        timing->before_hdr = make_query(D3D11_QUERY_TIMESTAMP);
+        if (timing->before_hdr) device_ctx->End(timing->before_hdr.get());
       }
 
       // Unbind render targets to avoid resource hazard (SRV vs RTV conflict)

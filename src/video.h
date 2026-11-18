@@ -590,6 +590,8 @@ namespace video {
 
   using packet_t = std::unique_ptr<packet_raw_t>;
 
+  void record_encoded_output(std::uint32_t session_id, std::int64_t frame_index, const std::optional<platf::frame_pipeline_trace_t> &trace);
+
   struct hdr_info_raw_t {
     explicit hdr_info_raw_t(bool enabled):
         enabled { enabled }, metadata {} {};

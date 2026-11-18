@@ -2172,6 +2172,7 @@ namespace video {
         }
 
         if (force_system_capture.load(std::memory_order_acquire)) {
+          BOOST_LOG(info) << "Reinitializing capture for ["sv << target_display_name << "]: system-memory capture requested"sv;
           artificial_reinit = true;
           return false;
         }
@@ -2195,6 +2196,7 @@ namespace video {
         }
 
         if (switch_display_event->peek()) {
+          BOOST_LOG(info) << "Reinitializing capture for ["sv << target_display_name << "]: display switch requested"sv;
           artificial_reinit = true;
           return false;
         }
@@ -2212,6 +2214,10 @@ namespace video {
 
       switch (status) {
         case platf::capture_e::reinit: {
+          const auto started_at = std::chrono::steady_clock::now();
+          for (const auto &ctx : capture_ctxs) {
+            perf::record_capture_reinit(ctx.config.perf_session_id, started_at);
+          }
           reinit_event.raise(true);
 
           // Some classes of images contain references to the display --> display won't delete unless img is deleted
@@ -2470,6 +2476,16 @@ namespace video {
     return true;
   }
 
+  void record_encoded_output(std::uint32_t session_id, std::int64_t frame_index, const std::optional<platf::frame_pipeline_trace_t> &trace) {
+    const auto recovery_ms = trace ? perf::record_encoded_frame(session_id, trace->capture_ready, trace->packet_ready)
+                                   : perf::record_encoded_frame(session_id);
+    if (recovery_ms) {
+      BOOST_LOG(info) << "First encoded frame after capture reinitialization: session="sv << session_id
+                      << ", frame="sv << frame_index
+                      << ", reinit_to_encoded_ms="sv << *recovery_ms;
+    }
+  }
+
   int
   encode_avcodec(
     int64_t frame_nr,
@@ -2574,7 +2590,7 @@ namespace video {
 
       packet->replacements = &session.replacements;
       packet->channel_data = channel_data;
-      perf::record_encoded_frame(session.perf_session_id);
+      record_encoded_output(session.perf_session_id, packet->frame_index(), packet->pipeline_trace);
       packets->raise(std::move(packet));
     }
 
@@ -2624,7 +2640,7 @@ namespace video {
       encoded_trace->packet_ready = std::chrono::steady_clock::now();
       packet->pipeline_trace = std::move(encoded_trace);
     }
-    perf::record_encoded_frame(session.perf_session_id);
+    record_encoded_output(session.perf_session_id, encoded_frame.frame_index, packet->pipeline_trace);
     packets->raise(std::move(packet));
 
     return 0;
@@ -2663,7 +2679,7 @@ namespace video {
       encoded_trace->packet_ready = std::chrono::steady_clock::now();
       packet->pipeline_trace = std::move(encoded_trace);
     }
-    perf::record_encoded_frame(session.perf_session_id);
+    record_encoded_output(session.perf_session_id, encoded_frame.frame_index, packet->pipeline_trace);
     packets->raise(std::move(packet));
 
     return 0;
@@ -4304,6 +4320,7 @@ namespace video {
         })
 
         if (switch_display_event->peek()) {
+          BOOST_LOG(info) << "Reinitializing capture for ["sv << active_display_name << "]: display switch requested"sv;
           ec = platf::capture_e::reinit;
           return false;
         }
@@ -4318,15 +4335,15 @@ namespace video {
         return true;
       };
 
-      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
-      switch (status) {
-        case platf::capture_e::reinit:
-        case platf::capture_e::error:
-        case platf::capture_e::ok:
-        case platf::capture_e::timeout:
-        case platf::capture_e::interrupted:
-          return ec != platf::capture_e::ok ? ec : status;
+      const auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
+      const auto result = ec != platf::capture_e::ok ? ec : status;
+      if (result == platf::capture_e::reinit) {
+        const auto started_at = std::chrono::steady_clock::now();
+        for (const auto &ctx : synced_session_ctxs) {
+          perf::record_capture_reinit(ctx->config.perf_session_id, started_at);
+        }
       }
+      return result;
     }
 
     return encode_e::ok;

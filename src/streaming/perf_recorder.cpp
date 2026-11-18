@@ -59,6 +59,7 @@ namespace perf {
       clock_t::time_point ended_at {};
       latency_window_t host_latency;
       pipeline_windows_t pipeline;
+      std::optional<clock_t::time_point> capture_reinit_started;
       std::shared_ptr<capture_source_counter_t> capture_source;
       std::uint64_t source_baseline = 0;
       std::uint64_t frame_rate_generation = 0;
@@ -98,10 +99,19 @@ namespace perf {
     std::mutex source_drain_mutex;
     std::condition_variable source_updates_finished;
     std::unordered_map<std::uint32_t, session_state_t> sessions;
+    std::atomic<unsigned> pending_capture_reinits { 0 };
     std::uint32_t latest_session_id = 0;
     std::unordered_map<std::string, clock_t::time_point> frame_rate_subscriptions;
     std::condition_variable subscription_changed;
     std::uint64_t next_collection_generation = 0;
+
+    // All changes to the count and the session marker are serialized by recorder_mutex.
+    void clear_capture_reinit(session_state_t &session) {
+      if (session.capture_reinit_started) {
+        session.capture_reinit_started.reset();
+        pending_capture_reinits.fetch_sub(1, std::memory_order_relaxed);
+      }
+    }
 
     void refresh_source_total(session_state_t &session) {
       if (session.capture_source) {
@@ -426,6 +436,7 @@ namespace perf {
     std::lock_guard lock { recorder_mutex };
 
     auto &session = sessions[metadata.session_id];
+    clear_capture_reinit(session);
     session = {};
     session.metadata = metadata;
     session.active = true;
@@ -455,6 +466,7 @@ namespace perf {
         refresh_source_total(it->second);
       }
       it->second.active = false;
+      clear_capture_reinit(it->second);
       it->second.ended_at = clock_t::now();
       prune_completed_sessions();
     }
@@ -493,6 +505,17 @@ namespace perf {
     }
 
     record_window_sample(it->second.host_latency, latency_ms, now, true);
+  }
+
+  void record_capture_reinit(std::uint32_t session_id, clock_t::time_point started_at) {
+    std::lock_guard lock { recorder_mutex };
+    const auto it = sessions.find(session_id);
+    if (it != sessions.end() && it->second.active) {
+      if (!it->second.capture_reinit_started) {
+        pending_capture_reinits.fetch_add(1, std::memory_order_relaxed);
+      }
+      it->second.capture_reinit_started = started_at;
+    }
   }
 
   void record_pipeline_sample(std::uint32_t session_id, const pipeline_sample_t &sample, std::chrono::steady_clock::time_point now) {
@@ -576,14 +599,22 @@ namespace perf {
     if (repeat) ++it->second.frame_counts[4];
   }
 
-  void record_encoded_frame(std::uint32_t session_id) {
+  std::optional<double> record_encoded_frame(std::uint32_t session_id,
+      const std::optional<clock_t::time_point> &capture_ready, const std::optional<clock_t::time_point> &packet_ready) {
     telemetry::hooks::frame_encoded(session_id);
     const auto generation = frame_rate_collection_epoch();
-    if (!generation) return;
+    if (!generation && (!packet_ready || !pending_capture_reinits.load(std::memory_order_relaxed))) return {};
     std::lock_guard lock { recorder_mutex };
-    if (frame_rate_collection_epoch() != generation) return;
     const auto it = sessions.find(session_id);
-    if (it != sessions.end() && it->second.active) ++it->second.frame_counts[3];
+    if (it == sessions.end() || !it->second.active) return {};
+    auto &session = it->second;
+    if (generation && frame_rate_collection_epoch() == generation) ++session.frame_counts[3];
+    const auto started = session.capture_reinit_started;
+    if (started && capture_ready && packet_ready && *capture_ready >= *started) {
+      clear_capture_reinit(session);
+      return std::chrono::duration<double, std::milli>(*packet_ready - *started).count();
+    }
+    return {};
   }
 
   nlohmann::json set_frame_rate_subscription(const std::string &consumer_id, bool enabled, std::chrono::milliseconds lease) {

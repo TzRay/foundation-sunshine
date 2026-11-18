@@ -65,6 +65,48 @@ namespace {
   }
 }
 
+TEST(PerfCaptureRecovery, OnlyTheFirstFreshEncodedFrameCompletesEachSessionsRebuild) {
+  constexpr auto first = 92002u;
+  constexpr auto second = 92003u;
+  const auto start = std::chrono::steady_clock::now();
+  begin(first);
+  begin(second);
+  EXPECT_FALSE(perf::record_encoded_frame(first, start, start + 1ms));
+
+  perf::record_capture_reinit(first, start);
+  perf::record_capture_reinit(second, start + 5ms);
+  EXPECT_FALSE(perf::record_encoded_frame(first)); // Repeat or replay.
+  EXPECT_FALSE(perf::record_encoded_frame(first, start - 1ms, start + 2ms)); // In-flight old frame.
+  EXPECT_FALSE(perf::record_encoded_frame(first, start + 1ms)); // No encoder output timestamp.
+  EXPECT_EQ(perf::record_encoded_frame(first, start + 2ms, start + 17ms), 17.0);
+  EXPECT_FALSE(perf::record_encoded_frame(first, start + 18ms, start + 19ms));
+  EXPECT_FALSE(perf::record_encoded_frame(second, start + 4ms, start + 11ms));
+  EXPECT_EQ(perf::record_encoded_frame(second, start + 5ms, start + 25ms), 20.0);
+  perf::end_session(first);
+  perf::end_session(second);
+}
+
+TEST(PerfCaptureRecovery, UsesTheLatestRebuildAndClearsItOnSessionReuse) {
+  constexpr auto id = 92004u;
+  const auto start = std::chrono::steady_clock::now();
+  begin(id);
+  perf::record_capture_reinit(id, start);
+  perf::record_capture_reinit(id, start + 10ms);
+  EXPECT_FALSE(perf::record_encoded_frame(id, start + 5ms, start + 11ms));
+  EXPECT_EQ(perf::record_encoded_frame(id, start + 12ms, start + 18ms), 8.0);
+
+  perf::record_capture_reinit(id, start + 20ms);
+  perf::end_session(id);
+  perf::record_capture_reinit(id, start + 22ms);
+  EXPECT_FALSE(perf::record_encoded_frame(id, start + 25ms, start + 26ms));
+  begin(id);
+  EXPECT_FALSE(perf::record_encoded_frame(id, start + 30ms, start + 31ms));
+  perf::record_capture_reinit(id, start + 35ms);
+  begin(id);
+  EXPECT_FALSE(perf::record_encoded_frame(id, start + 40ms, start + 41ms));
+  perf::end_session(id);
+}
+
 class PerfFrameRates : public ::testing::Test {
 protected:
   void SetUp() override { perf::set_frame_rate_subscription("unit-test", true); }

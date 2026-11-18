@@ -64,6 +64,7 @@ namespace perf {
   void update_session_bitrate(std::uint32_t session_id, int bitrate_kbps);
   void update_session_display(std::uint32_t session_id, int width, int height, int fps);
   void record_host_latency(std::uint32_t session_id, double latency_ms, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+  void record_capture_reinit(std::uint32_t session_id, std::chrono::steady_clock::time_point started_at);
   void record_pipeline_sample(std::uint32_t session_id, const pipeline_sample_t &sample, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
   void record_pyrowave_failure(std::uint32_t session_id, pyrowave_failure_stage_e stage);
   void record_transport_sample(std::uint32_t session_id, const transport_sample_t &sample);
@@ -72,7 +73,11 @@ namespace perf {
   void record_capture_frame(std::uint32_t session_id, const std::shared_ptr<capture_source_counter_t> &source,
     std::chrono::steady_clock::time_point now = {});
   void record_encode_submission(std::uint32_t session_id, bool repeat);
-  void record_encoded_frame(std::uint32_t session_id);
+  /// Returns the rebuild-to-output latency in milliseconds once, on the first fresh encoded frame.
+  std::optional<double> record_encoded_frame(
+    std::uint32_t session_id,
+    const std::optional<std::chrono::steady_clock::time_point> &capture_ready = {},
+    const std::optional<std::chrono::steady_clock::time_point> &packet_ready = {});
 
   /**
    * @brief Acquire/renew or release a consumer's frame-rate collection lease.

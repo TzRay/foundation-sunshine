@@ -170,6 +170,7 @@ namespace platf::dxgi {
       case WAIT_ABANDONED:
       case DXGI_ERROR_ACCESS_LOST:
       case DXGI_ERROR_ACCESS_DENIED:
+        BOOST_LOG(info) << "Reinitializing desktop capture after AcquireNextFrame [0x"sv << util::hex(status).to_string_view() << ']';
         return capture_e::reinit;
       case DXGI_ERROR_DEVICE_REMOVED:
       case DXGI_ERROR_DEVICE_RESET:
@@ -244,6 +245,7 @@ namespace platf::dxgi {
         return capture_e::ok;
 
       case DXGI_ERROR_ACCESS_LOST:
+        BOOST_LOG(info) << "Desktop duplication access lost during ReleaseFrame [0x"sv << util::hex(status).to_string_view() << ']';
         return capture_e::reinit;
 
       case DXGI_ERROR_DEVICE_REMOVED:
@@ -339,6 +341,7 @@ namespace platf::dxgi {
       // display or GPU changes. We should reinit to examine the updated state of
       // the display subsystem. It is recommended to call this once per frame.
       if (!factory->IsCurrent()) {
+        BOOST_LOG(info) << "Reinitializing capture for ["sv << captured_display_name() << "]: DXGI factory is no longer current"sv;
         return platf::capture_e::reinit;
       }
 

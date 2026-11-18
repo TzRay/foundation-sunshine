@@ -951,14 +951,20 @@ TEST(PyrowaveTransportTest, PublishesFrameWithProtectedRuntimeMetadata) {
   auto packets = mail->queue<video::packet_t>("pyrowave-test-video");
   auto source = std::make_shared<const std::vector<std::uint8_t>>(323933, 0x5a);
   const auto timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(12);
+  platf::frame_pipeline_trace_t trace;
+  trace.capture_ready = timestamp;
   const auto result = platf::pyrowave_windows::publish_transport_frame(
-    1, source, 1312, 0, packets, nullptr, timestamp, std::nullopt);
+    1, source, 1312, 0, packets, nullptr, timestamp, trace);
 
   ASSERT_TRUE(result.success);
   ASSERT_TRUE(packets->peek());
   auto packet = packets->pop(std::chrono::milliseconds(0));
   ASSERT_TRUE(packet);
   const auto &output = packet;
+  ASSERT_TRUE(result.pipeline_trace && result.pipeline_trace->packet_ready);
+  ASSERT_TRUE(output->pipeline_trace);
+  EXPECT_EQ(result.pipeline_trace->capture_ready, timestamp);
+  EXPECT_EQ(result.pipeline_trace->packet_ready, output->pipeline_trace->packet_ready);
   ASSERT_EQ(output->data_size(), result.bytes);
   ASSERT_GT(result.blocks, 255u);
   LI_PYROWAVE_PACKET_HEADER header {};

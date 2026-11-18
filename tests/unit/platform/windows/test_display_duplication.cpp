@@ -7,12 +7,13 @@ namespace {
   // an actual desktop surface. S, A, P and R mark snapshot, acquire, push and release.
   struct recording_duplication: IDXGIOutputDuplication {
     std::string calls;
-    bool lose_next = false;
+    HRESULT acquire_result = S_OK;
+    HRESULT release_result = S_OK;
     HRESULT STDMETHODCALLTYPE AcquireNextFrame(UINT, DXGI_OUTDUPL_FRAME_INFO *, IDXGIResource **) override {
       calls += 'A';
-      return lose_next ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
+      return acquire_result;
     }
-    HRESULT STDMETHODCALLTYPE ReleaseFrame() override { calls += 'R'; return S_OK; }
+    HRESULT STDMETHODCALLTYPE ReleaseFrame() override { calls += 'R'; return release_result; }
     ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
     ULONG STDMETHODCALLTYPE Release() override { return 1; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **) override { return E_NOINTERFACE; }
@@ -83,7 +84,7 @@ TEST(WindowsDesktopDuplication, ReleasesBeforeReacquiringAndOnStopOrRebuild) {
         EXPECT_TRUE(captured);
         EXPECT_TRUE(display.dup.has_frame);
         recorder.calls += 'P';
-        recorder.lose_next = mode == exit_mode::device_lost;
+        if (mode == exit_mode::device_lost) recorder.acquire_result = DXGI_ERROR_DEVICE_REMOVED;
         display.switch_display = mode == exit_mode::display_switch;
         display.surface_changed = mode == exit_mode::surface_change;
         return ++frames < 2;
@@ -93,5 +94,26 @@ TEST(WindowsDesktopDuplication, ReleasesBeforeReacquiringAndOnStopOrRebuild) {
       EXPECT_EQ(recorder.calls, calls);
     }
   }
+}
+
+TEST(WindowsDesktopDuplication, DistinguishesTimeoutFromAcquireAndReleaseAccessLoss) {
+  recording_duplication recorder;
+  platf::dxgi::duplication_t dup;
+  dup.dup.reset(&recorder);
+  DXGI_OUTDUPL_FRAME_INFO info {};
+  IDXGIResource *resource = nullptr;
+  auto acquire = [&]() { return dup.next_frame(info, std::chrono::milliseconds(0), &resource); };
+  recorder.acquire_result = DXGI_ERROR_WAIT_TIMEOUT;
+  EXPECT_EQ(acquire(), platf::capture_e::timeout);
+  recorder.acquire_result = DXGI_ERROR_ACCESS_LOST;
+  EXPECT_EQ(acquire(), platf::capture_e::reinit);
+  recorder.acquire_result = DXGI_ERROR_ACCESS_DENIED;
+  EXPECT_EQ(acquire(), platf::capture_e::reinit);
+  recorder.acquire_result = S_OK;
+  ASSERT_EQ(acquire(), platf::capture_e::ok);
+  recorder.release_result = DXGI_ERROR_ACCESS_LOST;
+  EXPECT_EQ(dup.release_frame(), platf::capture_e::reinit);
+  EXPECT_FALSE(dup.has_frame);
+  EXPECT_EQ(recorder.calls, "AAAAR");
 }
 #endif

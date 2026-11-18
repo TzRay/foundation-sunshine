@@ -162,8 +162,9 @@ namespace platf::pyrowave_windows {
       if (pipeline_trace) {
         pipeline_trace->packet_ready = std::chrono::steady_clock::now();
       }
-      output->pipeline_trace = std::move(pipeline_trace);
+      output->pipeline_trace = pipeline_trace;
       packets->raise(std::move(output));
+      result.pipeline_trace = std::move(pipeline_trace);
       result.success = true;
       return result;
     }

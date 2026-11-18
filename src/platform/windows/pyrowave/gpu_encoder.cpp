@@ -495,7 +495,7 @@ namespace platf::pyrowave_windows {
             publish_result.blocks,
             true);
         }
-        perf::record_encoded_frame(perf_session_id_);
+        video::record_encoded_output(perf_session_id_, frame_number, publish_result.pipeline_trace);
         return 0;
       }
 

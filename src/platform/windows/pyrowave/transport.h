@@ -20,6 +20,7 @@ namespace platf::pyrowave_windows {
     int result_code = 0;
     std::size_t bytes = 0;
     std::size_t blocks = 0;
+    std::optional<platf::frame_pipeline_trace_t> pipeline_trace;
   };
 
   [[nodiscard]] transport_publish_result_t

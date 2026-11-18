@@ -419,7 +419,7 @@ namespace platf::pyrowave_windows {
         publish_result.blocks,
         true);
     }
-    perf::record_encoded_frame(base_session.perf_session_id);
+    video::record_encoded_output(base_session.perf_session_id, frame_number, publish_result.pipeline_trace);
     return 0;
   }
 }  // namespace platf::pyrowave_windows

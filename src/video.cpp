@@ -996,9 +996,9 @@ namespace video {
       }
     }
 
-    nvenc::nvenc_encoded_frame
+    std::optional<nvenc::nvenc_encoded_frame>
     encode_frame(uint64_t frame_index) {
-      if (!device || !device->nvenc) return {};
+      if (!device || !device->nvenc) return nvenc::nvenc_encoded_frame {};
 
       using decision_e = hdr_metadata::vivid_startup_gate_t::decision_e;
       const auto gated = vivid_gate.observe(device->hdr_luminance_stats, std::chrono::steady_clock::now());
@@ -1012,7 +1012,7 @@ namespace video {
         // Keep converting capture frames so the asynchronous GPU analyzer can
         // produce independent samples, but do not let the client see a plain-HLG
         // IDR followed by a mid-stream transition into HDR Vivid.
-        return { {}, frame_index, false, false };
+        return std::nullopt;
       }
 
       // Pass per-frame HDR luminance stats to NVENC for dynamic metadata injection
@@ -2595,7 +2595,9 @@ namespace video {
     }
     session.track_frame_timestamp(submitted_frame_index, frame_timestamp, std::move(pipeline_trace));
 
-    auto encoded_frame = session.encode_frame(frame_nr);
+    auto result = session.encode_frame(frame_nr);
+    if (!result) return 0;  // Vivid preroll held this frame before NVENC submission.
+    auto &encoded_frame = *result;
     if (encoded_frame.data.empty()) {
       // There is no queue of retained NVENC input/output resources in this
       // backend. Do not resubmit on the same resources after NEED_MORE_INPUT.

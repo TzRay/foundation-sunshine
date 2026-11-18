@@ -586,7 +586,7 @@ namespace display_device {
           }
         }
 
-        if (!settings.apply_config(config_copy, retry_session, pre_saved_initial_topology)) {
+        if (!settings.apply_config(config_copy, retry_session, pre_saved_initial_topology, pre_vdd_devices)) {
           BOOST_LOG(warning) << "[Display Deferred Retry] Applying display settings failed; stopping retries while allowing the stream to continue";
           // WARNING! After call to the method below, this lambda function is no longer valid!
           // DO NOT access anything from the capture list!
@@ -641,7 +641,7 @@ namespace display_device {
       }
     }
 
-    const auto apply_result = settings.apply_config(*parsed_config, session, pre_saved_initial_topology);
+    const auto apply_result = settings.apply_config(*parsed_config, session, pre_saved_initial_topology, pending_vdd_.pre_vdd_devices);
     if (apply_result) {
       timer->setup_timer(nullptr);
       pending_vdd_.reset();

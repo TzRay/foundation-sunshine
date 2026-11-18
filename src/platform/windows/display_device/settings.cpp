@@ -23,6 +23,7 @@ namespace display_device {
   struct settings_t::persistent_data_t {
     topology_pair_t topology; /**< Contains topology before the modification and the one we modified. */
     std::string original_primary_display; /**< Original primary display in the topology we modified. Empty value if we didn't modify it. */
+    std::string initial_primary_display; /**< Physical primary before VDD creation, restored after its topology is active. */
     device_display_mode_map_t original_modes; /**< Original display modes in the topology we modified. Empty value if we didn't modify it. */
     hdr_state_map_t original_hdr_states; /**< Original display HDR states in the topology we modified. Empty value if we didn't modify it. */
     std::optional<win_color_profile::state_t> color_profile; /**< Temporary physical-display ICC override and its restore snapshot. */
@@ -43,6 +44,7 @@ namespace display_device {
     contains_modifications() const {
       return !is_topology_the_same(topology.initial, topology.modified) ||
              !original_primary_display.empty() ||
+             !initial_primary_display.empty() ||
              !original_modes.empty() ||
              !original_hdr_states.empty() ||
              color_profile.has_value();
@@ -53,6 +55,7 @@ namespace display_device {
       json = {
         { "topology", data.topology },
         { "original_primary_display", data.original_primary_display },
+        { "initial_primary_display", data.initial_primary_display },
         { "original_modes", data.original_modes },
         { "original_hdr_states", data.original_hdr_states },
       };
@@ -65,6 +68,7 @@ namespace display_device {
     from_json(const nlohmann::json &json, persistent_data_t &data) {
       json.at("topology").get_to(data.topology);
       json.at("original_primary_display").get_to(data.original_primary_display);
+      data.initial_primary_display = json.value("initial_primary_display", std::string {});
       json.at("original_modes").get_to(data.original_modes);
       json.at("original_hdr_states").get_to(data.original_hdr_states);
       if (const auto profile = json.find("color_profile"); profile != json.end() && !profile->is_null()) {
@@ -700,6 +704,8 @@ namespace display_device {
         BOOST_LOG(info) << "Removed VDD devices from persistent topology (VDD may have been destroyed)";
         data_modified = true;
         
+        if (all_removed_vdd_ids.count(data.original_primary_display)) data.original_primary_display.clear();
+        if (all_removed_vdd_ids.count(data.initial_primary_display)) data.initial_primary_display.clear();
         // Clean up HDR states and display modes using the VDD IDs from topology removal
         // This works even after VDD is destroyed, since we got IDs before checking friendly_name
         for (const auto& vdd_id : all_removed_vdd_ids) {
@@ -784,6 +790,14 @@ namespace display_device {
           newly_enabled_devices.merge(get_newly_enabled_devices_from_topology(current_topology, data.topology.initial));
           current_topology = data.topology.initial;
           data_modified = true;
+          if (!data.initial_primary_display.empty()) {
+            if (is_primary_device(data.initial_primary_display) || set_as_primary_device(data.initial_primary_display)) {
+              data.initial_primary_display.clear();
+            }
+            else {
+              partially_failed = true;
+            }
+          }
         }
         else {
           BOOST_LOG(error) << "Failed to switch back to the initial topology!";
@@ -947,7 +961,8 @@ namespace display_device {
   settings_t::apply_config(
     const parsed_config_t &config,
     const rtsp_stream::launch_session_t &session,
-    const boost::optional<active_topology_t> &pre_saved_initial_topology) {
+    const boost::optional<active_topology_t> &pre_saved_initial_topology,
+    const boost::optional<device_info_map_t> &pre_vdd_devices) {
     auto profile_setting = color_profile::resolve_client_hdr_profile(
       config::get_clients_config(), session.client_cert_uuid, session.client_name);
     if (!profile_setting) {
@@ -959,7 +974,7 @@ namespace display_device {
     }
 
     const bool client_hdr_enabled = session.enable_hdr;
-    const auto do_apply_config { [this, &pre_saved_initial_topology, &profile_setting, &session, client_hdr_enabled](const parsed_config_t &config) -> settings_t::apply_result_t {
+    const auto do_apply_config { [this, &pre_saved_initial_topology, &pre_vdd_devices, &profile_setting, &session, client_hdr_enabled](const parsed_config_t &config) -> settings_t::apply_result_t {
       // 检测是否为VDD模式
       const bool is_vdd_mode = config.use_vdd && *config.use_vdd;
 
@@ -1031,6 +1046,15 @@ namespace display_device {
       // was applied.
       persistent_data_t new_settings { topology_result->pair };
       persistent_data_t &current_settings { persistent_data ? *persistent_data : new_settings };
+      if (is_vdd_mode && !persistent_data && pre_vdd_devices) {
+        const auto initial_devices = get_device_ids_from_topology(new_settings.topology.initial);
+        for (const auto &[id, info] : *pre_vdd_devices) {
+          if (info.device_state == device_state_e::primary && info.friendly_name != ZAKO_NAME && initial_devices.count(id)) {
+            new_settings.initial_primary_display = id;
+            break;
+          }
+        }
+      }
       const bool should_skip_new_vdd_only_persistence =
         is_vdd_mode &&
         !persistent_data &&

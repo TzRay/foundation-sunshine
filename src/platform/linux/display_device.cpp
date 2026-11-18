@@ -98,7 +98,9 @@ namespace display_device {
   }
 
   settings_t::apply_result_t
-  settings_t::apply_config(const parsed_config_t &) {
+  settings_t::apply_config(const parsed_config_t &, const rtsp_stream::launch_session_t &,
+                           const boost::optional<active_topology_t> &,
+                           const boost::optional<device_info_map_t> &) {
     // Not implemented
     return { apply_result_t::result_e::success };
   }

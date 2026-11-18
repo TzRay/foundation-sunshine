@@ -4,7 +4,7 @@
 
 namespace {
   // Drive the production capture loop and duplication owner without acquiring
-  // an actual desktop surface. S marks entry to the next capture attempt.
+  // an actual desktop surface. S, A, P and R mark snapshot, acquire, push and release.
   struct recording_duplication: IDXGIOutputDuplication {
     std::string calls;
     bool lose_next = false;
@@ -31,12 +31,13 @@ namespace {
   struct recording_display: platf::dxgi::display_ddup_vram_t {
     recording_duplication &recorder;
     bool switch_display = false;
-    explicit recording_display(recording_duplication &record): recorder(record) {
+    bool surface_changed = false;
+    recording_display(recording_duplication &record, UINT refresh_rate): recorder(record) {
       dup.dup.reset(&record);
       client_frame_rate = 60;
       client_frame_rate_rational = {60, 1};
-      display_refresh_rate_rounded = 120;
-      display_refresh_rate = {120, 1};
+      display_refresh_rate_rounded = refresh_rate;
+      display_refresh_rate = {refresh_rate, 1};
     }
     bool is_hdr() override { return false; }
     platf::capture_e snapshot(const pull_free_image_cb_t &, std::shared_ptr<platf::img_t> &img,
@@ -47,6 +48,7 @@ namespace {
       IDXGIResource *resource = nullptr;
       const auto status = dup.next_frame(info, timeout, &resource);
       if (status == platf::capture_e::ok) {
+        if (surface_changed) return platf::capture_e::reinit;
         img = std::make_shared<platf::img_t>();
         img->frame_timestamp = std::chrono::steady_clock::now();
       }
@@ -56,27 +58,40 @@ namespace {
 }
 
 TEST(WindowsDesktopDuplication, ReleasesBeforeReacquiringAndOnStopOrRebuild) {
-  for (int exit_mode = 0; exit_mode < 3; ++exit_mode) {
-    recording_duplication recorder;
-    recording_display display(recorder);
-    IDXGIFactory1 *factory = nullptr;
-    ASSERT_HRESULT_SUCCEEDED(CreateDXGIFactory1(IID_IDXGIFactory1, reinterpret_cast<void **>(&factory)));
-    display.factory.reset(factory);
-    unsigned frames = 0;
-    bool cursor = false;
-    const auto status = display.capture([&](auto &&, bool captured) {
-      EXPECT_TRUE(captured);
-      EXPECT_TRUE(display.dup.has_frame);
-      recorder.calls += 'P';
-      ++frames;
-      recorder.lose_next = exit_mode == 1;
-      display.switch_display = exit_mode == 2;
-      return frames < 2;
-    }, {}, &cursor);
-    EXPECT_FALSE(display.dup.has_frame);
-    EXPECT_EQ(status, exit_mode ? platf::capture_e::reinit : platf::capture_e::ok);
-    const char *expected[] = {"SAPSRAPR", "SAPSRA", "SAPSR"};
-    EXPECT_EQ(recorder.calls, expected[exit_mode]);
+  enum class exit_mode { stop, device_lost, display_switch, surface_change };
+  struct scenario {
+    exit_mode mode;
+    const char *calls;
+  };
+  const scenario cases[] = {
+    {exit_mode::stop, "SAPRSAPR"},
+    {exit_mode::device_lost, "SAPRSA"},
+    {exit_mode::display_switch, "SAPRS"},
+    {exit_mode::surface_change, "SAPRSAR"},
+  };
+  for (const UINT refresh_rate : {60u, 120u}) {
+    for (const auto &[mode, calls] : cases) {
+      SCOPED_TRACE(::testing::Message() << refresh_rate << " Hz, expected " << calls);
+      recording_duplication recorder;
+      recording_display display(recorder, refresh_rate);
+      IDXGIFactory1 *factory = nullptr;
+      ASSERT_HRESULT_SUCCEEDED(CreateDXGIFactory1(IID_IDXGIFactory1, reinterpret_cast<void **>(&factory)));
+      display.factory.reset(factory);
+      unsigned frames = 0;
+      bool cursor = false;
+      const auto status = display.capture([&](auto &&, bool captured) {
+        EXPECT_TRUE(captured);
+        EXPECT_TRUE(display.dup.has_frame);
+        recorder.calls += 'P';
+        recorder.lose_next = mode == exit_mode::device_lost;
+        display.switch_display = mode == exit_mode::display_switch;
+        display.surface_changed = mode == exit_mode::surface_change;
+        return ++frames < 2;
+      }, {}, &cursor);
+      EXPECT_FALSE(display.dup.has_frame);
+      EXPECT_EQ(status, mode == exit_mode::stop ? platf::capture_e::ok : platf::capture_e::reinit);
+      EXPECT_EQ(recorder.calls, calls);
+    }
   }
 }
 #endif

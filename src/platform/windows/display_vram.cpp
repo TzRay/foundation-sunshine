@@ -3635,6 +3635,13 @@ namespace platf::dxgi {
   };
 
   capture_e
+  display_ddup_vram_t::capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) {
+    // A stop callback or a mode change can return before the normal release.
+    auto release_on_exit = util::fail_guard([this] { dup.release_frame(); });
+    return display_base_t::capture(push_captured_image_cb, pull_free_image_cb, cursor);
+  }
+
+  capture_e
   display_ddup_vram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
     HRESULT status;
     DXGI_OUTDUPL_FRAME_INFO frame_info;

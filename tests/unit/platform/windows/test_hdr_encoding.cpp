@@ -6,6 +6,10 @@
   #include <array>
   #include <cmath>
   #include <cstdint>
+  #include <cstdlib>
+  #include <cstring>
+  #include <vector>
+  #include "../../../../src/platform/windows/hdr_analysis_cadence.h"
   #include <filesystem>
   #include <fstream>
   #include <iterator>
@@ -19,10 +23,12 @@ namespace {
   using Microsoft::WRL::ComPtr;
 
   class shader_includes_t: public ID3DInclude {
+    std::filesystem::path root_;
   public:
+    explicit shader_includes_t(std::filesystem::path root = SUNSHINE_SHADERS_DIR): root_(std::move(root)) {}
     HRESULT STDMETHODCALLTYPE
     Open(D3D_INCLUDE_TYPE, LPCSTR name, LPCVOID, LPCVOID *data, UINT *size) override {
-      std::ifstream file(std::filesystem::path(SUNSHINE_SHADERS_DIR) / name, std::ios::binary);
+      std::ifstream file(root_ / name, std::ios::binary);
       if (!file) return E_FAIL;
       const std::string source { std::istreambuf_iterator<char>(file), {} };
       auto copy = new char[source.size()];
@@ -293,6 +299,151 @@ void main(uint3 id : SV_DispatchThreadID) {
     for (UINT i = 0; i < 256; ++i) histogram_count += bins[i];
     context->Unmap(histogram_readback.Get(), 0);
     EXPECT_EQ(histogram_count, patches.size());
+  }
+
+  TEST(HdrEncoding, BusyReadbackSkipsSubmissionAndPreservesCadence) {
+    uint64_t frame = 0;
+    std::vector<unsigned> submissions;
+    for (unsigned i = 0; i < 13; ++i) {
+      if (platf::dxgi::hdr_snapshot_due(frame, i >= 1 && i <= 5)) submissions.push_back(i);
+    }
+    EXPECT_EQ(frame, 13u);
+    EXPECT_EQ(submissions, (std::vector<unsigned> {0, 8, 12}));
+  }
+
+  using planes_t = std::array<std::vector<uint8_t>, 4>;
+
+  // Model the P010 plane UAVs separately on WARP, as in the VPE tests below.
+  void run_fused_conversion(const std::filesystem::path &root, bool hlg,
+                            UINT width, UINT height, UINT cells_x, UINT cells_y, planes_t &planes, bool pending = false) {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ASSERT_HRESULT_SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+      nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context));
+    const auto path = root / (hlg ? "convert_yuv420_p010_cs_hybrid_log_gamma.hlsl" :
+                                     "convert_yuv420_p010_cs_perceptual_quantizer.hlsl");
+    shader_includes_t includes(root);
+    D3D_SHADER_MACRO macros[] = { {"HDR_ANALYSIS_SNAPSHOT", "1"}, {} };
+    ComPtr<ID3DBlob> code, errors;
+    uint64_t frame = 0;
+    const bool write_snapshot = platf::dxgi::hdr_snapshot_due(frame, pending);
+    const auto compiled = D3DCompileFromFile(path.c_str(), write_snapshot ? macros : nullptr, &includes, "main_cs", "cs_5_0",
+      D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
+    ASSERT_HRESULT_SUCCEEDED(compiled) << (errors ? static_cast<const char *>(errors->GetBufferPointer()) : "");
+    ComPtr<ID3D11ComputeShader> shader;
+    ASSERT_HRESULT_SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader));
+    context->CSSetShader(shader.Get(), nullptr, 0);
+
+    // Binary16 scRGB, from negative values through black, diffuse white and highlights.
+    constexpr uint16_t levels[] = {0xbc00, 0xb800, 0, 0x2800, 0x3000, 0x3400, 0x3800, 0x3a00,
+                                    0x3c00, 0x3e00, 0x4000, 0x4400, 0x4800, 0x4c00, 0x5000, 0x5800};
+    std::vector<std::array<uint16_t, 4>> pixels(size_t(width) * height);
+    for (UINT y = 0; y < height; ++y) {
+      for (UINT x = 0; x < width; ++x) {
+        pixels[y * width + x] = {levels[(x * 5 + y) % 16], levels[(x + y * 7) % 16],
+                                 levels[(x ^ y) % 16], 0x3c00};
+      }
+    }
+    D3D11_TEXTURE2D_DESC desc {};
+    desc.Width = width; desc.Height = height; desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA initial { pixels.data(), UINT(width * sizeof(pixels[0])), 0 };
+    ComPtr<ID3D11Texture2D> source;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ASSERT_HRESULT_SUCCEEDED(device->CreateTexture2D(&desc, &initial, &source));
+    ASSERT_HRESULT_SUCCEEDED(device->CreateShaderResourceView(source.Get(), nullptr, &srv));
+    context->CSSetShaderResources(0, 1, srv.GetAddressOf());
+
+    const float colors[] = { .2627f, .678f, .0593f, 0, -.1396f, -.3604f, .5f, .5f,
+                              .5f, -.4598f, -.0402f, .5f, .85f, .06f, .88f, .06f };
+    const UINT layout[] = { 0, 0, width, height, width, height, 0, 0 };
+    struct { UINT x, y, src_x, src_y, stats; float peak; UINT pad[2]; } analysis {
+      cells_x, cells_y, width, height, 1, 10000.f, {} };
+    const float encoding[] = { 1000.f, 1.2f, 0, 0 };
+    auto bind_constant = [&](UINT slot, const auto &value) {
+      D3D11_BUFFER_DESC buffer_desc {};
+      buffer_desc.ByteWidth = sizeof(value);
+      buffer_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+      D3D11_SUBRESOURCE_DATA data { &value, 0, 0 };
+      ComPtr<ID3D11Buffer> buffer;
+      ASSERT_HRESULT_SUCCEEDED(device->CreateBuffer(&buffer_desc, &data, &buffer));
+      context->CSSetConstantBuffers(slot, 1, buffer.GetAddressOf());
+    };
+    bind_constant(0, colors); bind_constant(1, layout); bind_constant(2, analysis); bind_constant(3, encoding);
+
+    const DXGI_FORMAT formats[] = { DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM,
+                                    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_FLOAT };
+    const UINT widths[] = { width, width / 2, cells_x, cells_x };
+    const UINT heights[] = { height, height / 2, cells_y, cells_y };
+    const UINT pixel_bytes[] = { 2, 4, 8, 2 };
+    std::array<ComPtr<ID3D11Texture2D>, 4> targets;
+    std::array<ComPtr<ID3D11UnorderedAccessView>, 4> views;
+    for (UINT i = 0; i < targets.size(); ++i) {
+      desc.Width = widths[i]; desc.Height = heights[i]; desc.Format = formats[i];
+      desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+      ASSERT_HRESULT_SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &targets[i]));
+      ASSERT_HRESULT_SUCCEEDED(device->CreateUnorderedAccessView(targets[i].Get(), nullptr, &views[i]));
+      if (i >= 2) {
+        const float previous[] = {1, 1, 1, 1};
+        context->ClearUnorderedAccessViewFloat(views[i].Get(), previous);
+      }
+      context->CSSetUnorderedAccessViews(i, 1, views[i].GetAddressOf(), nullptr);
+    }
+    context->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
+    ID3D11UnorderedAccessView *unbound[4] {};
+    context->CSSetUnorderedAccessViews(0, 4, unbound, nullptr);
+    for (UINT i = 0; i < targets.size(); ++i) {
+      targets[i]->GetDesc(&desc);
+      desc.BindFlags = 0; desc.Usage = D3D11_USAGE_STAGING; desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ComPtr<ID3D11Texture2D> staging;
+      ASSERT_HRESULT_SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging));
+      context->CopyResource(staging.Get(), targets[i].Get());
+      D3D11_MAPPED_SUBRESOURCE mapped {};
+      ASSERT_HRESULT_SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+      const UINT row_bytes = widths[i] * pixel_bytes[i];
+      planes[i].resize(row_bytes * heights[i]);
+      for (UINT y = 0; y < heights[i]; ++y) {
+        std::memcpy(planes[i].data() + y * row_bytes,
+          static_cast<const uint8_t *>(mapped.pData) + y * mapped.RowPitch, row_bytes);
+      }
+      context->Unmap(staging.Get(), 0);
+      EXPECT_TRUE(std::any_of(planes[i].begin(), planes[i].end(), [](uint8_t v) { return v != 0; }));
+    }
+  }
+
+  TEST(HdrEncoding, PendingSnapshotSurvivesConversionOnWarp) {
+    planes_t busy, due;
+    ASSERT_NO_FATAL_FAILURE(run_fused_conversion(SUNSHINE_SHADERS_DIR, false, 34, 18, 17, 9, busy, true));
+    ASSERT_NO_FATAL_FAILURE(run_fused_conversion(SUNSHINE_SHADERS_DIR, false, 34, 18, 17, 9, due));
+    EXPECT_EQ(busy[0], due[0]);
+    EXPECT_EQ(busy[1], due[1]);
+    for (unsigned plane : {2u, 3u}) {
+      EXPECT_NE(busy[plane], due[plane]);
+      for (size_t offset = 0; offset < busy[plane].size(); offset += 2) {
+        uint16_t value;
+        std::memcpy(&value, busy[plane].data() + offset, sizeof(value));
+        ASSERT_EQ(value, 0x3c00u); // Previous binary16 1.0, including every PQ cell.
+      }
+    }
+  }
+
+  TEST(HdrEncoding, FusedP010AndCellStatisticsMatchReferenceShader) {
+    const char *reference = std::getenv("SUNSHINE_TEST_SHADER_BASELINE");
+    if (!reference) GTEST_SKIP() << "Set SUNSHINE_TEST_SHADER_BASELINE to the reference DirectX shader directory";
+    struct Case { bool hlg; UINT width, height, cells_x, cells_y; };
+    const Case cases[] {{false, 3840, 2160, 1920, 1080}, {false, 34, 18, 17, 9}, {false, 34, 18, 13, 7},
+                        {true, 34, 18, 17, 9}, {true, 34, 18, 13, 7}};
+    for (const auto &c : cases) {
+      SCOPED_TRACE(::testing::Message() << "HLG=" << c.hlg << " cells=" << c.cells_x << 'x' << c.cells_y);
+      planes_t before, after;
+      ASSERT_NO_FATAL_FAILURE(run_fused_conversion(reference, c.hlg, c.width, c.height, c.cells_x, c.cells_y, before));
+      ASSERT_NO_FATAL_FAILURE(run_fused_conversion(SUNSHINE_SHADERS_DIR, c.hlg, c.width, c.height, c.cells_x, c.cells_y, after));
+      for (size_t i = 0; i < before.size(); ++i) {
+        ASSERT_EQ(before[i].size(), after[i].size());
+        EXPECT_EQ(std::memcmp(before[i].data(), after[i].data(), before[i].size()), 0) << "plane " << i;
+      }
+    }
   }
 
   TEST(HdrEncoding, VpePqAnalysisUsesCroppedScaledOutputForBothRanges) {

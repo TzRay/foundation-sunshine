@@ -93,12 +93,20 @@ void main_cs(uint3 DTid : SV_DispatchThreadID,
         // so mean(PQ(nits)) is not PQ(mean(nits)). HDR Vivid needs the former.
         float sum_maxrgb_pq = 0.0;
         uint pixel_count = 0;
+        uint2 tile_begin = DTid.xy - GTid.xy;
+        bool shared_cell = all(cell_end - cell_begin == uint2(2, 2)) &&
+                           all(cell_begin >= tile_begin) && all(cell_end <= tile_begin + CS_TILE) &&
+                           all(cell_end <= uint2(src_size));
 
         for (uint y = cell_begin.y; y < cell_end.y; ++y) {
             for (uint x = cell_begin.x; x < cell_end.x; ++x) {
-                float3 cell_rgb = (x == uint(rect_pos.x) && y == uint(rect_pos.y))
-                    ? src_rgb
-                    : source_image.Load(int3(uint2(x, y), 0)).rgb;
+                float3 cell_rgb;
+                [branch] if (shared_cell) {
+                    cell_rgb = s_rgb[y - tile_begin.y][x - tile_begin.x + 1];
+                } else {
+                    cell_rgb = (x == uint(rect_pos.x) && y == uint(rect_pos.y))
+                        ? src_rgb : source_image.Load(int3(uint2(x, y), 0)).rgb;
+                }
                 float maxrgb_nits = HdrAnalysisMaxRgbNits(cell_rgb);
                 min_maxrgb_nits = min(min_maxrgb_nits, maxrgb_nits);
                 max_maxrgb_nits = max(max_maxrgb_nits, maxrgb_nits);

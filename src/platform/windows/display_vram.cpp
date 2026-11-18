@@ -29,6 +29,7 @@ extern "C" {
 #include "src/image_enhancement/config.h"
 #include "display_cursor.h"
 #include "display_vram_internal.h"
+#include "hdr_analysis_cadence.h"
 #include "misc.h"
 #include "pre_encode_filter.h"
 #include "src/config.h"
@@ -2085,7 +2086,7 @@ namespace platf::dxgi {
 
     // Must match HLSL GroupResult layout exactly
     static constexpr uint32_t HISTOGRAM_BINS = 256;
-    static constexpr uint32_t HDR_ANALYSIS_INTERVAL = 4;
+
     static constexpr uint32_t HDR_ANALYSIS_MAX_WIDTH = 1920;
     static constexpr uint32_t HDR_ANALYSIS_MAX_HEIGHT = 1080;
 
@@ -2115,9 +2116,7 @@ namespace platf::dxgi {
 
     bool
     should_dispatch_hdr_analysis() {
-      const bool should_dispatch = (hdr_analysis_frame_index % HDR_ANALYSIS_INTERVAL) == 0;
-      ++hdr_analysis_frame_index;
-      return should_dispatch;
+      return hdr_snapshot_due(hdr_analysis_frame_index, hdr_analysis_pending);
     }
 
     /**
@@ -2334,7 +2333,7 @@ namespace platf::dxgi {
       BOOST_LOG(info) << "HDR luminance analyzer initialized (two-pass): " << width << "x" << height
                       << ", analysis " << hdr_analysis_width << "x" << hdr_analysis_height
                       << ", " << hdr_num_groups << " groups (" << groups_x << "x" << groups_y << ")"
-                      << ", interval 1/" << HDR_ANALYSIS_INTERVAL
+                      << ", interval 1/" << hdr_analysis_interval
                       << ", staging: " << sizeof(FinalResult) << " bytes";
       return 0;
     }

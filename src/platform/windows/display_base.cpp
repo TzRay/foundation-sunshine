@@ -333,6 +333,10 @@ namespace platf::dxgi {
     });
 
     sleep_overshoot_logger.reset();
+    const bool retain_snapshot = retain_snapshot_while_pacing();
+    auto release_on_exit = util::fail_guard([&] {
+      if (retain_snapshot) release_snapshot();
+    });
 
     while (true) {
       // This will return false if the HDR state changes or for any number of other
@@ -495,9 +499,11 @@ namespace platf::dxgi {
           return status;
       }
 
-      status = release_snapshot();
-      if (status != platf::capture_e::ok) {
-        return status;
+      // DDX VRAM has already copied the image. Hold the duplication frame
+      // across the pacing sleep; next_frame() releases just before Acquire.
+      if (!retain_snapshot || status != capture_e::ok) {
+        status = release_snapshot();
+        if (status != platf::capture_e::ok) return status;
       }
     }
 

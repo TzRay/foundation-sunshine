@@ -341,6 +341,7 @@ namespace platf::dxgi {
     snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) = 0;
     virtual capture_e
     release_snapshot() = 0;
+    virtual bool retain_snapshot_while_pacing() const { return false; }
     virtual int
     complete_img(img_t *img, bool dummy) = 0;
   };
@@ -505,6 +506,7 @@ namespace platf::dxgi {
    */
   class display_ddup_vram_t: public display_vram_t {
   public:
+    bool retain_snapshot_while_pacing() const override { return true; }
     int
     init(const ::video::config_t &config, const std::string &display_name);
     capture_e

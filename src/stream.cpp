@@ -32,6 +32,8 @@
 #include <rs.h>
 
 #include <boost/atomic.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <boost/endian/arithmetic.hpp>
 #include <boost/function.hpp>
 #include <boost/make_shared.hpp>
@@ -88,6 +90,7 @@ extern "C" {
 #include "streaming/measured_bitrate.h"
 #include "streaming/perf_recorder.h"
 #include "streaming/video_pacing.h"
+#include "streaming/video_fec_order.h"
 #include "sync.h"
 #include "thread_safe.h"
 #include "tray/system_tray.h"
@@ -727,7 +730,7 @@ namespace stream {
     struct {
       std::string ping_payload;
 
-      int lowseq;
+      std::uint32_t lowseq;
       udp::endpoint peer;
 
       std::optional<crypto::cipher::gcm_t> cipher;
@@ -1375,7 +1378,7 @@ namespace stream {
     };
 
     static fec_t
-    encode(const std::string_view &payload, size_t blocksize, size_t fecpercentage, size_t minparityshards, size_t prefixsize) {
+    prepare(const std::string_view &payload, size_t blocksize, size_t fecpercentage, size_t minparityshards, size_t prefixsize) {
       auto payload_size = payload.size();
 
       auto pad = payload_size % blocksize != 0;
@@ -1423,16 +1426,9 @@ namespace stream {
       // Add a payload buffer describing the shard buffer
       payload_buffers.emplace_back(std::begin(shards), shards.size());
 
-      if (fecpercentage != 0) {
-        // Point into our allocated buffer for the parity shards
-        for (auto x = 0; x < parity_shards; ++x) {
-          shards_p[data_shards + x] = (uint8_t *) &shards[(parity_shard_offset + x) * blocksize];
-        }
-
-        // packets = parity_shards + data_shards
-        rs_t rs { reed_solomon_new(data_shards, parity_shards) };
-
-        reed_solomon_encode(rs.get(), shards_p.begin(), nr_shards, blocksize);
+      // Point into our allocated buffer for the parity shards.
+      for (size_t x = 0; x < parity_shards; ++x) {
+        shards_p[data_shards + x] = (uint8_t *) &shards[(parity_shard_offset + x) * blocksize];
       }
 
       return {
@@ -1446,6 +1442,16 @@ namespace stream {
         std::move(shards_p),
         std::move(payload_buffers),
       };
+    }
+
+    static void
+    calculate_parity(fec_t &block) {
+      const auto parity = block.size() - block.data_shards;
+      if (!parity) return;
+      rs_t rs { reed_solomon_new(block.data_shards, parity) };
+      if (!rs || reed_solomon_encode(rs.get(), block.shards_p.begin(), block.size(), block.blocksize) != 0) {
+        throw std::runtime_error("Video FEC encoding failed");
+      }
     }
   }  // namespace fec
 
@@ -3827,6 +3833,8 @@ namespace stream {
     }
 
     streaming::video_pacer_t video_pacer;
+    std::optional<boost::asio::thread_pool> interleave_worker;
+    std::vector<char> interleave_batch;
 
     crash::watched_thread_t crash_watch("video-broadcast", 20000);
 
@@ -4051,8 +4059,6 @@ namespace stream {
       }
       const auto fec_blocks_needed = layout->count;
       std::array<std::string_view, video_fec::max_blocks> fec_blocks;
-      auto fec_blocks_begin = fec_blocks.begin();
-      auto fec_blocks_end = fec_blocks.begin() + fec_blocks_needed;
       size_t offset = 0;
       for (size_t i = 0; i < fec_blocks_needed; ++i) {
         const auto bytes = std::min(payload.size() - offset, static_cast<size_t>(layout->blocks[i].data) * blocksize);
@@ -4100,15 +4106,17 @@ namespace stream {
         const auto timestamp = video_rtp_timestamp(presentation_time, video_epoch);
 
         std::size_t frame_sent_packets = 0;  // packets of this frame that reached the socket: a frame that could not be sent is not a sent frame
-        auto blockIndex = 0;
-        std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
-          auto packets = (current_payload.size() + (blocksize - 1)) / blocksize;
-
-          for (int x = 0; x < packets; ++x) {
+        const size_t prefixsize = session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0;
+        const bool mixed = session->config.interleave_video_fec && !is_pyrowave && video_fec::should_interleave(*layout);
+        auto peer_address = session->video.peer.address();
+        const auto prepare_block = [&](size_t blockIndex, uint32_t base, size_t prefix) {
+          const auto current_payload = fec_blocks[blockIndex];
+          const auto packets = layout->blocks[blockIndex].data;
+          for (size_t x = 0; x < packets; ++x) {
             auto *inspect = (video_packet_raw_t *) &current_payload[x * blocksize];
 
             inspect->packet.frameIndex = packet->frame_index();
-            inspect->packet.streamPacketIndex = ((uint32_t) lowseq + x) << 8;
+            inspect->packet.streamPacketIndex = ((uint32_t) base + x) << 8;
 
             // Match multiFecFlags with Moonlight
             inspect->packet.multiFecFlags = 0x10;
@@ -4122,149 +4130,180 @@ namespace stream {
               inspect->packet.flags |= FLAG_EOF;
             }
           }
+          return fec::prepare(current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, prefix);
+        };
+        const auto stamp_shard = [&](video_packet_raw_t *inspect, char *prefix_bytes, const fec::fec_t &shards,
+                                     size_t blockIndex, uint32_t base, size_t x, uint8_t finished) {
+          inspect->packet.fecInfo =
+            (x << 12 |
+              shards.data_shards << 22 |
+              shards.percentage << 4) | (mixed ? SS_FEC_INFO_INTERLEAVED : 0);
 
-          frame_fec_latency_logger.first_point_now();
-          // If video encryption is enabled, we allocate space for the encryption header before each shard
-          auto shards = fec::encode(current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets,
-            session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
-          frame_fec_latency_logger.second_point_now_and_log();
+          inspect->rtp.header = 0x80 | FLAG_EXTENSION;
+          inspect->rtp.sequenceNumber = util::endian::big<uint16_t>(base + x);
+          inspect->rtp.timestamp = util::endian::big<uint32_t>(timestamp);
 
-          auto peer_address = session->video.peer.address();
-          auto batch_info = platf::batched_send_info_t {
-            shards.headers.begin(),
-            shards.prefixsize,
-            shards.payload_buffers,
-            shards.blocksize,
-            0,
-            0,
-            (uintptr_t) sock.native_handle(),
-            peer_address,
-            session->video.peer.port(),
-            session->localAddress,
-          };
+          inspect->packet.multiFecBlocks = (blockIndex << 4) | ((fec_blocks_needed - 1) << 6) | finished;
+          inspect->packet.frameIndex = packet->frame_index();
 
-          size_t next_shard_to_send = 0;
+          // Encrypt this shard if video encryption is enabled
+          if (session->video.cipher) {
+            // We use the deterministic IV construction algorithm specified in NIST SP 800-38D
+            // Section 8.2.1. The sequence number is our "invocation" field and the 'V' in the
+            // high bytes is the "fixed" field. Because each client provides their own unique
+            // key, our values in the fixed field need only uniquely identify each independent
+            // use of the client's key with AES-GCM in our code.
+            //
+            // The IV counter is 64 bits long which allows for 2^64 encrypted video packets
+            // to be sent to each client before the IV repeats.
+            std::copy_n((uint8_t *) &session->video.gcm_iv_counter, sizeof(session->video.gcm_iv_counter), std::begin(iv));
+            iv[11] = 'V';  // Video stream
+            session->video.gcm_iv_counter++;
 
-          // set FEC info now that we know for sure what our percentage will be for this frame
-          for (auto x = 0; x < shards.size(); ++x) {
-            auto *inspect = (video_packet_raw_t *) shards.data(x);
-
-            inspect->packet.fecInfo =
-              (x << 12 |
-                shards.data_shards << 22 |
-                shards.percentage << 4);
-
-            inspect->rtp.header = 0x80 | FLAG_EXTENSION;
-            inspect->rtp.sequenceNumber = util::endian::big<uint16_t>(lowseq + x);
-            inspect->rtp.timestamp = util::endian::big<uint32_t>(timestamp);
-
-            inspect->packet.multiFecBlocks = (blockIndex << 4) | ((fec_blocks_needed - 1) << 6);
-            inspect->packet.frameIndex = packet->frame_index();
-
-            // Encrypt this shard if video encryption is enabled
-            if (session->video.cipher) {
-              // We use the deterministic IV construction algorithm specified in NIST SP 800-38D
-              // Section 8.2.1. The sequence number is our "invocation" field and the 'V' in the
-              // high bytes is the "fixed" field. Because each client provides their own unique
-              // key, our values in the fixed field need only uniquely identify each independent
-              // use of the client's key with AES-GCM in our code.
-              //
-              // The IV counter is 64 bits long which allows for 2^64 encrypted video packets
-              // to be sent to each client before the IV repeats.
-              std::copy_n((uint8_t *) &session->video.gcm_iv_counter, sizeof(session->video.gcm_iv_counter), std::begin(iv));
-              iv[11] = 'V';  // Video stream
-              session->video.gcm_iv_counter++;
-
-              // Encrypt the target buffer in place
-              auto *prefix = (video_packet_enc_prefix_t *) shards.prefix(x);
-              prefix->frameNumber = packet->frame_index();
-              std::copy(std::begin(iv), std::end(iv), prefix->iv);
-              session->video.cipher->encrypt(std::string_view { (char *) inspect, (size_t) blocksize },
-                prefix->tag, (uint8_t *) inspect, &iv);
-            }
-
-            if (x - next_shard_to_send + 1 >= send_batch_size ||
-                x + 1 == shards.size()) {
-              // Do pacing within the frame.
-              // Also trigger pacing before the first send_batch() of the frame
-              // to account for the last send_batch() of the previous frame.
-              if (session->config.smooth_video_pacing) {
-                const auto due = session->video.batch_pacer.deadline(std::chrono::steady_clock::now(),
-                  ratecontrol_frame_packets_sent == 0);
-                const auto before_wait = std::chrono::steady_clock::now();
-                if (before_wait < due) timer->sleep_for(due - before_wait);
-                const auto started = std::chrono::steady_clock::now();
-                transport_sample.pacer_lateness_ms = std::max(transport_sample.pacer_lateness_ms,
-                  std::chrono::duration<double, std::milli>(started - due).count());
-                session->video.batch_pacer.sent(started,
-                  (x - next_shard_to_send + 1) * (shards.blocksize + shards.prefixsize));
-              }
-              else if (pacing.paced) {
-                const auto due = video_pacer.due(pacing, ratecontrol_frame_packets_sent, blocksize);
-                const auto send_now = std::chrono::steady_clock::now();
-                if (send_now < due) timer->sleep_for(due - send_now);
-                transport_sample.pacer_lateness_ms = std::max(transport_sample.pacer_lateness_ms,
-                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - due).count());
-              }
-
-              size_t current_batch_size = x - next_shard_to_send + 1;
-              batch_info.block_offset = next_shard_to_send;
-              batch_info.block_count = current_batch_size;
-
-              frame_send_batch_latency_logger.first_point_now();
-              // Use a batched send if it's supported on this platform
-              const auto result = platf::send_batch(batch_info);
-              transport_sample.packets_attempted += current_batch_size;
-              if (result.error) transport_sample.last_batch_error = result.error;
-              if (result.status == platf::batch_send_status_e::fallback) {
-                BOOST_LOG(verbose) << "Falling back to unbatched send"sv;
-                ++transport_sample.fallback_batches;
-              }
-              const auto accepted = platf::send_datagram_suffix(current_batch_size, result, [&](std::size_t y) {
-                auto send_info = platf::send_info_t {
-                  shards.prefix(next_shard_to_send + y),
-                  shards.prefixsize,
-                  shards.data(next_shard_to_send + y),
-                  shards.blocksize,
-                  (uintptr_t) sock.native_handle(),
-                  peer_address,
-                  session->video.peer.port(),
-                  session->localAddress,
-                };
-                return platf::send(send_info);
-              });
-              transport_sample.packets_accepted += accepted;
-              frame_sent_packets += accepted;
-              if (accepted != 0) {
-                note_measured_send(session, static_cast<std::uint64_t>(shards.prefixsize + shards.blocksize) * accepted);
-                if (!session->first_video_packet_logged.exchange(true)) {
-                  BOOST_LOG(info) << "First video packet sent: frame "sv << packet->frame_index()
-                                  << (packet->is_idr() ? " (key frame)"sv : ""sv) << ", "sv
-                                  << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - session->created_at).count()
-                                  << " ms after the session was created"sv;
-                }
-              }
-              transport_sample.failed_batches += accepted < current_batch_size;
-              transport_sample.would_block_batches += result.status == platf::batch_send_status_e::would_block;
-              frame_send_batch_latency_logger.second_point_now_and_log();
-
-              ratecontrol_frame_packets_sent += current_batch_size;
-              next_shard_to_send = x + 1;
-            }
+            // Encrypt the target buffer in place
+            auto *prefix = (video_packet_enc_prefix_t *) prefix_bytes;
+            prefix->frameNumber = packet->frame_index();
+            std::copy(std::begin(iv), std::end(iv), prefix->iv);
+            session->video.cipher->encrypt(std::string_view { (char *) inspect, (size_t) blocksize },
+              prefix->tag, (uint8_t *) inspect, &iv);
+          }
+        };
+        const auto send_batch = [&](platf::batched_send_info_t &batch_info) {
+          const size_t current_batch_size = batch_info.block_count;
+          // Do pacing within the frame.
+          // Also trigger pacing before the first send_batch() of the frame
+          // to account for the last send_batch() of the previous frame.
+          if (session->config.smooth_video_pacing) {
+            const auto due = session->video.batch_pacer.deadline(std::chrono::steady_clock::now(),
+              ratecontrol_frame_packets_sent == 0);
+            const auto before_wait = std::chrono::steady_clock::now();
+            if (before_wait < due) timer->sleep_for(due - before_wait);
+            const auto started = std::chrono::steady_clock::now();
+            transport_sample.pacer_lateness_ms = std::max(transport_sample.pacer_lateness_ms,
+              std::chrono::duration<double, std::milli>(started - due).count());
+            session->video.batch_pacer.sent(started,
+              current_batch_size * (batch_info.payload_size + batch_info.header_size));
+          }
+          else if (pacing.paced) {
+            const auto due = video_pacer.due(pacing, ratecontrol_frame_packets_sent, blocksize);
+            const auto send_now = std::chrono::steady_clock::now();
+            if (send_now < due) timer->sleep_for(due - send_now);
+            transport_sample.pacer_lateness_ms = std::max(transport_sample.pacer_lateness_ms,
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - due).count());
           }
 
-          // remember this in case the next frame comes immediately
+          frame_send_batch_latency_logger.first_point_now();
+          // Use a batched send if it's supported on this platform
+          const auto result = platf::send_batch(batch_info);
+          transport_sample.packets_attempted += current_batch_size;
+          if (result.error) transport_sample.last_batch_error = result.error;
+          if (result.status == platf::batch_send_status_e::fallback) {
+            BOOST_LOG(verbose) << "Falling back to unbatched send"sv;
+            ++transport_sample.fallback_batches;
+          }
+          const auto accepted = platf::send_datagram_suffix(current_batch_size, result, [&](std::size_t y) {
+            const auto index = batch_info.block_offset + y;
+            auto send_info = platf::send_info_t {
+              batch_info.header_size ? batch_info.headers + index * batch_info.header_size : nullptr,
+              batch_info.header_size,
+              batch_info.buffer_for_payload_offset(index * batch_info.payload_size).buffer,
+              batch_info.payload_size,
+              (uintptr_t) sock.native_handle(),
+              peer_address,
+              session->video.peer.port(),
+              session->localAddress,
+            };
+            return platf::send(send_info);
+          });
+          transport_sample.packets_accepted += accepted;
+          frame_sent_packets += accepted;
+          if (accepted != 0) {
+            note_measured_send(session, static_cast<std::uint64_t>(batch_info.header_size + batch_info.payload_size) * accepted);
+            if (!session->first_video_packet_logged.exchange(true)) {
+              BOOST_LOG(info) << "First video packet sent: frame "sv << packet->frame_index()
+                              << (packet->is_idr() ? " (key frame)"sv : ""sv) << ", "sv
+                              << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - session->created_at).count()
+                              << " ms after the session was created"sv;
+            }
+          }
+          transport_sample.failed_batches += accepted < current_batch_size;
+          transport_sample.would_block_batches += result.status == platf::batch_send_status_e::would_block;
+          frame_send_batch_latency_logger.second_point_now_and_log();
+
+          ratecontrol_frame_packets_sent += current_batch_size;
+        };
+
+        if (mixed) {
+          // The worker reads immutable RS input. Stamp and encrypt only the wire
+          // copy so neither the RTP header nor ciphertext can race parity generation.
+          std::vector<fec::fec_t> groups;
+          groups.reserve(fec_blocks_needed);
+          std::array<uint32_t, video_fec::max_blocks> bases {};
+          for (size_t g = 0; g < fec_blocks_needed; ++g) {
+            bases[g] = lowseq;
+            groups.push_back(prepare_block(g, lowseq, 0));
+            lowseq += groups.back().size();
+          }
+          if (!interleave_worker) interleave_worker.emplace(1);
+          std::packaged_task<void()> parity_job([&]() {
+            for (auto &group : groups) {
+              frame_fec_latency_logger.first_point_now();
+              fec::calculate_parity(group);
+              frame_fec_latency_logger.second_point_now_and_log();
+            }
+          });
+          auto parity_ready = parity_job.get_future();
+          boost::asio::post(*interleave_worker, [job = std::move(parity_job)]() mutable { job(); });
+          auto wait_before_release = util::fail_guard([&]() {
+            if (parity_ready.valid()) parity_ready.wait();
+          });
+
+          const size_t wire_size = prefixsize + blocksize;
+          interleave_batch.resize(wire_size * send_batch_size);
+          std::vector<platf::buffer_descriptor_t> wire_buffers {{interleave_batch.data(), interleave_batch.size()}};
+          platf::batched_send_info_t batch {nullptr, 0, wire_buffers, wire_size, 0, 0,
+            (uintptr_t) sock.native_handle(), peer_address, session->video.peer.port(), session->localAddress};
+          video_fec::for_each_interleaved_shard(*layout, [&](size_t g, size_t x, uint8_t finished) {
+            auto &group = groups[g];
+            if (x >= group.data_shards && parity_ready.valid()) parity_ready.get();
+            auto *wire = interleave_batch.data() + batch.block_count * wire_size;
+            auto *raw = wire + prefixsize;
+            std::memcpy(raw, group.data(x), blocksize);
+            stamp_shard(reinterpret_cast<video_packet_raw_t *>(raw), wire, group, g, bases[g], x, finished);
+            if (++batch.block_count == send_batch_size) {
+              send_batch(batch);
+              batch.block_count = 0;
+            }
+          });
+          if (batch.block_count) send_batch(batch);
           video_pacer.end_frame(pacing, ratecontrol_frame_packets_sent, blocksize, std::chrono::steady_clock::now());
+        }
+        else {
+          for (size_t g = 0; g < fec_blocks_needed; ++g) {
+            frame_fec_latency_logger.first_point_now();
+            auto shards = prepare_block(g, lowseq, prefixsize);
+            fec::calculate_parity(shards);
+            frame_fec_latency_logger.second_point_now_and_log();
 
-          BOOST_LOG(verbose) << "Sent Frame seq ["sv << packet->frame_index() << "] pts ["sv << timestamp
-                             << "] shards ["sv << shards.size() << "/"sv << shards.percentage << "%]"sv
-                             << (frame_is_dupe ? " Dupe" : "")
-                             << (packet->is_idr() ? " Key" : "")
-                             << (packet->after_ref_frame_invalidation ? " RFI" : "");
-
-          ++blockIndex;
-          lowseq += shards.size();
-        });
+            platf::batched_send_info_t batch {shards.headers.begin(), prefixsize, shards.payload_buffers, shards.blocksize, 0, 0,
+              (uintptr_t) sock.native_handle(), peer_address, session->video.peer.port(), session->localAddress};
+            for (size_t x = 0; x < shards.size(); ++x) {
+              stamp_shard(reinterpret_cast<video_packet_raw_t *>(shards.data(x)), shards.prefix(x), shards, g, lowseq, x, 0);
+              if (++batch.block_count == send_batch_size || x + 1 == shards.size()) {
+                send_batch(batch);
+                batch.block_offset += batch.block_count;
+                batch.block_count = 0;
+              }
+            }
+            video_pacer.end_frame(pacing, ratecontrol_frame_packets_sent, blocksize, std::chrono::steady_clock::now());
+            BOOST_LOG(verbose) << "Sent Frame seq ["sv << packet->frame_index() << "] pts ["sv << timestamp
+                               << "] shards ["sv << shards.size() << "/"sv << shards.percentage << "%]"sv
+                               << (frame_is_dupe ? " Dupe" : "")
+                               << (packet->is_idr() ? " Key" : "")
+                               << (packet->after_ref_frame_invalidation ? " RFI" : "");
+            lowseq += shards.size();
+          }
+        }
 
         session->video.lowseq = lowseq;
         frame_network_latency_logger.second_point_now_and_log();

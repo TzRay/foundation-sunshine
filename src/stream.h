@@ -54,6 +54,7 @@ namespace stream {
     int minRequiredFecPackets;
     std::shared_ptr<video_fec::controller_t> fec_control;
     bool fec_feedback = false;
+    bool interleave_video_fec = false;
     bool smooth_video_pacing = false;
     bool endpoint_auto_refresh = false;
     int mlFeatureFlags;

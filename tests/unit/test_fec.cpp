@@ -1,9 +1,39 @@
 #include "src/streaming/bitrate.h"
 #include "src/streaming/fec.h"
+#include "src/streaming/video_fec_order.h"
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
 #include <vector>
+
+TEST(VideoFec, LargeFrameOrderAdvancesLastOriginalAtSameWireCost) {
+  const auto layout = video_fec::plan(714, 30, 2);
+  ASSERT_TRUE(layout && video_fec::should_interleave(*layout));
+  std::array<std::array<bool, 255>, video_fec::max_blocks> seen {};
+  unsigned total = 0, old_last = 0, next_last = 0, emitted = 0, finished = 0;
+  for (size_t g = 0; g < layout->count; ++g) {
+    old_last = total + layout->blocks[g].data;
+    total = old_last + layout->blocks[g].parity;
+  }
+  video_fec::for_each_interleaved_shard(*layout, [&](size_t g, unsigned i, unsigned mask) {
+    const auto block = layout->blocks[g];
+    ASSERT_LT(i, block.data + block.parity);
+    ASSERT_FALSE(seen[g][i]);
+    seen[g][i] = true;
+    ++emitted;
+    if (i < block.data) next_last = emitted;
+    if (i + 1 == block.data) finished |= 1U << g;
+    EXPECT_EQ(mask, finished);
+  });
+  EXPECT_EQ(emitted, total);
+  EXPECT_EQ(old_last, 876u);
+  EXPECT_EQ(next_last, 746u);
+  for (const auto &small : {video_fec::plan(70, 30, 2), video_fec::plan(330, 5, 2),
+                            video_fec::plan(714, 0, 2), video_fec::plan(1010, 30, 2)}) {
+    ASSERT_TRUE(small);
+    EXPECT_FALSE(video_fec::should_interleave(*small));
+  }
+}
 
 TEST(VideoFec, PreferenceParserRejectsInvalidAndOutOfRangeInput) {
   for (const auto input : { "", "4x", "-3", "101", "999999999999999999999", " 1", "+1" })

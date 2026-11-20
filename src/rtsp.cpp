@@ -1375,6 +1375,7 @@ namespace rtsp_stream {
 
     ss << "a=x-ss-general.encryptionSupported:" << encryption_flags_supported << std::endl;
     ss << "a=x-ss-video[0].fecControlVersion:1" << std::endl;
+    ss << "a=x-ss-video[0].fecInterleaveVersion:1" << std::endl;
     ss << "a=x-ss-general.encryptionRequested:" << encryption_flags_requested << std::endl;
 
     // 记录加密请求状态用于调试
@@ -1956,6 +1957,8 @@ namespace rtsp_stream {
       config.videoQosType = getArg("x-nv-vqos[0].qosTrafficType"sv);
       config.encryptionFlagsEnabled = getArg("x-ss-general.encryptionEnabled"sv);
       const auto fec_summary = args.find("x-ml-video.fecSummaryVersion"sv);
+      const auto interleave = args.find("x-ml-video.fecInterleaveVersion"sv);
+      config.interleave_video_fec = interleave != args.end() && interleave->second == "1";
       config.fec_feedback = fec_summary != args.end() && fec_summary->second == "1" && config.controlProtocolType == 13;
       if (const auto requested = args.find("x-ml-video.fecPercentage"sv); requested != args.end()) {
         const auto value = video_fec::parse_preference(requested->second);
@@ -2225,6 +2228,7 @@ namespace rtsp_stream {
     // Resolve the session's protection once. PyroWave owns its separate parity;
     // legacy clients without a total request retain their initial encoder target.
     const bool legacy_rs = config.monitor.videoFormat != LI_PYROWAVE_VIDEO_FORMAT;
+    config.interleave_video_fec = legacy_rs && config.interleave_video_fec;
     const auto host_fec = config::stream.fec_percentage;
     const auto host_automatic = config::stream.fec_auto;
     if (legacy_rs) {
@@ -2263,7 +2267,8 @@ namespace rtsp_stream {
     BOOST_LOG(info) << "Session bitrate budget: " << config.monitor.bitrate_budget->total()
                    << " Kbps, encoder: " << config.monitor.bitrate << " Kbps, FEC: " << initial_fec
                    << "%, audio (including FEC): " << audio_reserve << " Kbps, video pacing: "
-                   << (config.smooth_video_pacing ? "smooth-v1" : "legacy");
+                   << (config.smooth_video_pacing ? "smooth-v1" : "legacy")
+                   << ", large-frame packet order: " << (config.interleave_video_fec ? "interleaved-v1" : "sequential");
 
     if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
       BOOST_LOG(warning) << "HEVC is disabled, yet the client requested HEVC"sv;

@@ -4423,7 +4423,7 @@ namespace video {
         })
 
         if (switch_display_event->peek()) {
-          BOOST_LOG(info) << "Reinitializing capture for ["sv << active_display_name << "]: display switch requested"sv;
+          BOOST_LOG(info) << "Reinitializing capture for ["sv << active_logical_display_name << "]: display switch requested"sv;
           ec = platf::capture_e::reinit;
           return false;
         }

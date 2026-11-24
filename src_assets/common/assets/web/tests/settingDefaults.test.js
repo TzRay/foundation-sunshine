@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { SETTING_META } from '../../../../../../ds5-ui-m3e/src/settings/meta.js'
+import { SETTING_META } from 'foundation-ui/settings/index.js'
 
 const WEB = dirname(fileURLToPath(import.meta.url))
 const ROOT = fileURLToPath(new URL('../../../../../', import.meta.url))

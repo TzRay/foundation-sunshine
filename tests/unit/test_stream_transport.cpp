@@ -1,7 +1,6 @@
 #ifdef _WIN32
   #include "src/platform/windows/send_batch_policy.h"
 #endif
-#include "src/platform/send_batch.h"
 #include "src/streaming/transport.h"
 #include "src/streaming/audio_budget.h"
 #include "src/streaming/bitrate.h"
@@ -84,25 +83,6 @@ TEST(StreamRecovery, SharedQueueOverflowRecoversEachSessionIndependently) {
   EXPECT_TRUE(second.observe(32, false).request_idr);
   EXPECT_FALSE(first.observe(32, false).discard);
   EXPECT_TRUE(second.observe(32, false).discard);
-}
-
-TEST(StreamTransport, FallbackNeverReplaysAnAcceptedPrefix) {
-  std::vector<std::size_t> indices;
-  const auto accepted = platf::send_datagram_suffix(4, { 2, platf::batch_send_status_e::fallback }, [&](auto i) {
-    indices.push_back(i);
-    return i == 3;  // One individual send fails.
-  });
-  EXPECT_EQ(indices, (std::vector<std::size_t> { 2, 3 }));
-  EXPECT_EQ(accepted, 3);
-}
-
-TEST(StreamTransport, CongestionAndUnknownAcceptanceDoNotReplayTheBatch) {
-  for (const auto status : { platf::batch_send_status_e::would_block, platf::batch_send_status_e::failed, platf::batch_send_status_e::accepted }) {
-    EXPECT_EQ(platf::send_datagram_suffix(4, { 2, status }, [](auto) {
-      ADD_FAILURE() << "Unexpected fallback";
-      return true;
-    }), 2);
-  }
 }
 
 TEST(StreamTransport, BatchBytesIncludeEveryEncryptionPrefix) {

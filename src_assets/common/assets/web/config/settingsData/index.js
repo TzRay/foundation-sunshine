@@ -7,10 +7,11 @@ import { SETTING_META as sharedMeta, isChanged as sharedIsChanged } from 'founda
 import { homesOf as sharedHomesOf } from 'foundation-ui/settings/displayTree.js'
 import { SEARCH_INDEX } from './searchIndex.js'
 import { LABELS } from './labels.js'
+import { ALIASES } from './aliases.js'
 
-provideSettingsData({ searchIndex: SEARCH_INDEX, labels: LABELS })
+provideSettingsData({ searchIndex: SEARCH_INDEX, labels: LABELS, aliases: ALIASES })
 
-export { SEARCH_INDEX, LABELS }
+export { SEARCH_INDEX, LABELS, ALIASES }
 
 // The source selector lives alongside the MAT switch in this fork.
 export const SETTING_META = Object.freeze({ ...sharedMeta, mat_source: { tier: 3, control: 'seg', def: 'objects' } })

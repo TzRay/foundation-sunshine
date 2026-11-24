@@ -59,6 +59,8 @@ namespace perf {
     int last_batch_error = 0;
   };
 
+  enum class pyrowave_queue_event_e { replaced_pending, dropped_full };
+
   void begin_session(const session_metadata_t &metadata);
   void end_session(std::uint32_t session_id);
   void update_session_bitrate(std::uint32_t session_id, int bitrate_kbps);
@@ -69,6 +71,7 @@ namespace perf {
   void record_pyrowave_failure(std::uint32_t session_id, pyrowave_failure_stage_e stage);
   void record_transport_sample(std::uint32_t session_id, const transport_sample_t &sample);
   void record_audio_send_failure(std::uint32_t session_id, bool fec);
+  void record_pyrowave_queue_event(std::uint32_t session_id, pyrowave_queue_event_e event);
 
   void record_capture_frame(std::uint32_t session_id, const std::shared_ptr<capture_source_counter_t> &source,
     std::chrono::steady_clock::time_point now = {});

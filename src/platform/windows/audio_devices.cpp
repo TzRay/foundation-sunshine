@@ -10,7 +10,11 @@
  */
 #include <windows.h>
 
+#include <audioclient.h>
 #include <cfgmgr32.h>
+#include <spatialaudioclient.h>
+#include <roapi.h>
+#include <wrl/wrappers/corewrappers.h>
 #include <mmdeviceapi.h>
 #include <objbase.h>
 #include <propidl.h>
@@ -23,6 +27,20 @@
 #include "src/platform/windows/misc.h"
 
 namespace audio_devices {
+  namespace winrt_abi {
+    // Windows.Media.Audio.idl, UniversalApiContract v7. MinGW does not ship the projection.
+    struct spatial_device_config : IInspectable {
+      virtual HRESULT STDMETHODCALLTYPE get_DeviceId(HSTRING *) = 0;
+      virtual HRESULT STDMETHODCALLTYPE get_IsSpatialAudioSupported(boolean *) = 0;
+      virtual HRESULT STDMETHODCALLTYPE IsSpatialAudioFormatSupported(HSTRING, boolean *) = 0;
+      virtual HRESULT STDMETHODCALLTYPE get_ActiveSpatialAudioFormat(HSTRING *) = 0;
+    };
+    struct spatial_device_factory : IInspectable {
+      virtual HRESULT STDMETHODCALLTYPE GetForDeviceId(HSTRING, spatial_device_config **) = 0;
+    };
+
+  }  // namespace winrt_abi
+
   namespace {
     // The property keys by value: mingw's mmdeviceapi.h declares PKEY_AudioEndpoint_FormFactor only extern, so
     // naming it here would need INITGUID in this file, which would define every GUID of the headers a second time.
@@ -93,6 +111,48 @@ namespace audio_devices {
       return out;
     }
 
+    std::optional<bool> home_theater_enabled(const std::wstring &id) {
+      using namespace Microsoft::WRL::Wrappers;
+      constexpr IID factory_id = {0x3ec37f7b, 0x936d, 0x4e04, {0x97, 0x28, 0x28, 0x27, 0xd9, 0xf7, 0x58, 0xc4}};
+      com_ptr_t<winrt_abi::spatial_device_factory> factory;
+      HStringReference class_name(L"Windows.Media.Audio.SpatialAudioDeviceConfiguration");
+      if (FAILED(RoGetActivationFactory(class_name.Get(), factory_id, reinterpret_cast<void **>(factory.out())))) return {};
+      // GetForDeviceId takes the audio render interface path (DEVINTERFACE_AUDIO_RENDER).
+      const auto path = L"\\\\?\\SWD#MMDEVAPI#" + id + L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+      com_ptr_t<winrt_abi::spatial_device_config> config;
+      if (FAILED(factory->GetForDeviceId(HStringReference(path.c_str()).Get(), config.out())) || !config) return {};
+      HString format;
+      if (FAILED(config->get_ActiveSpatialAudioFormat(format.GetAddressOf()))) return {};
+      // SpatialAudioFormatSubtype.DolbyAtmosForHomeTheater
+      return CompareStringOrdinal(format.GetRawBuffer(nullptr), -1, L"{A289735D-FA3E-4E35-9D7D-B6F896ACB2E7}", -1, TRUE) == CSTR_EQUAL;
+    }
+
+    // Read the mix and spatial capacity without starting a stream or changing the device.
+    void read_mat_capabilities(IMMDevice *device, endpoint_t &endpoint) {
+      com_ptr_t<IAudioClient> audio;
+      WAVEFORMATEX *mix = nullptr;
+      if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(audio.out()))) &&
+          SUCCEEDED(audio->GetMixFormat(&mix)) && mix) {
+        endpoint.channels = mix->nChannels;
+        endpoint.sample_rate = mix->nSamplesPerSec;
+        bool bed = false;
+        if (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix->cbSize >= 22) {
+          const auto &ext = *reinterpret_cast<WAVEFORMATEXTENSIBLE *>(mix);
+          const auto mask = ext.dwChannelMask;
+          bed = mix->nSamplesPerSec == 48000 && mix->wBitsPerSample == 32 &&
+                ext.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && mix->nBlockAlign == 4 * mix->nChannels &&
+                ((mix->nChannels == 2 && mask == 3) || (mix->nChannels == 6 && (mask == 0x3f || mask == 0x60f)) ||
+                 (mix->nChannels == 8 && mask == 0x63f));
+        }
+        endpoint.bed_compatible = bed;
+        CoTaskMemFree(mix);
+      }
+      com_ptr_t<ISpatialAudioClient> spatial;
+      UINT32 count;
+      if (SUCCEEDED(device->Activate(__uuidof(ISpatialAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(spatial.out()))) &&
+          SUCCEEDED(spatial->GetMaxDynamicObjectCount(&count))) endpoint.max_dynamic_objects = count;
+    }
+
     void
     read_flow(IMMDeviceEnumerator *enumerator, EDataFlow flow, std::vector<endpoint_t> &out) {
       const auto flow_value = flow == eRender ? flow_e::render : flow_e::capture;
@@ -111,7 +171,8 @@ namespace audio_devices {
         endpoint.flow = flow_value;
         LPWSTR id = nullptr;
         if (FAILED(device->GetId(&id)) || !id) continue;
-        endpoint.id = platf::to_utf8(std::wstring(id));
+        const std::wstring endpoint_id(id);
+        endpoint.id = platf::to_utf8(endpoint_id);
         CoTaskMemFree(id);
 
         DWORD state = 0;
@@ -131,6 +192,10 @@ namespace audio_devices {
         }
         else {
           endpoint.form_factor = "unknown";
+        }
+        if (flow == eRender && state == DEVICE_STATE_ACTIVE) {
+          read_mat_capabilities(device.p, endpoint);
+          endpoint.mat_configured = home_theater_enabled(endpoint_id);
         }
         endpoint.is_default = endpoint.id == default_console;
         endpoint.is_default_communications = endpoint.id == default_comms;
@@ -184,7 +249,7 @@ namespace audio_devices {
   enumerate_endpoints(std::vector<endpoint_t> &out) {
     out.clear();
     // The request thread may already have COM in another apartment model: that is fine, only an unbalanced uninitialize is not.
-    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT init = RoInitialize(RO_INIT_MULTITHREADED);
     const bool initialized = SUCCEEDED(init);
     if (FAILED(init) && init != RPC_E_CHANGED_MODE) return false;
 
@@ -197,7 +262,7 @@ namespace audio_devices {
         ok = true;
       }
     }
-    if (initialized) CoUninitialize();
+    if (initialized) RoUninitialize();
     return ok;
   }
 }  // namespace audio_devices

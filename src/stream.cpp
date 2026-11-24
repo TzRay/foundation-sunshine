@@ -105,6 +105,7 @@ extern "C" {
 #include "platform/common.h"
 #ifdef _WIN32
   #include "platform/windows/mmcss_audio.h"
+  #include "spatial_audio/mat_desktop_route.h"
 #endif
 #include "touch_keyboard_session.h"
 #include "telemetry/hooks.h"
@@ -4971,6 +4972,9 @@ namespace stream {
     if (session->config.audio.codec == audio::CODEC_MAT_LIVE) {
       // MAT bypasses audio::capture(), which normally raises the capture
       // thread priority. Its pipe reads and 20 ms pacing have the same deadline.
+#ifdef _WIN32
+      spatial_audio::MatDesktopRoute desktop_route;
+#endif
       session->audio.mat_log = std::make_unique<mat_log_t>();
       session->audio.mat_buffers.prepare(MAT_LIVE_PACKET);
       platf::adjust_thread_priority(platf::thread_priority_e::critical);

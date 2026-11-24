@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,6 +38,8 @@ namespace audio_devices {
     std::string form_factor;  ///< EndpointFormFactor as a word, see form_factor_name
     bool is_default = false;  ///< the default endpoint of its direction for the console role
     bool is_default_communications = false;  ///< the default endpoint for the communications role
+    std::optional<unsigned> channels, sample_rate, max_dynamic_objects;
+    std::optional<bool> mat_configured, bed_compatible;
   };
 
   /// Known virtual devices, by the word the JSON carries.

@@ -6,6 +6,7 @@ import { openDeviceManager } from '../../utils/helpers.js'
 import { apiJson, apiPostJson } from '../../utils/apiFetch.js'
 import { MBanner, MButton, MChip, MFooter, MGroup, MItem, MSection, MStatusPills } from 'foundation-ui/vue'
 import AvRoutes from './audiovideo/AvRoutes.vue'
+import MatLiveSettings from './audiovideo/MatLiveSettings.vue'
 import CfgDevice from '../../components/cfg/CfgDevice.vue'
 import VbCableRow from '../../components/cfg/VbCableRow.vue'
 import NoDefaultOutputNotice from '../../components/cfg/NoDefaultOutputNotice.vue'
@@ -203,6 +204,7 @@ onBeforeUnmount(() => {
         <template v-else-if="platform === 'macos'"><a href="https://github.com/mattingalls/Soundflower" target="_blank" rel="noopener noreferrer">Soundflower</a>, <a href="https://github.com/ExistentialAudio/BlackHole" target="_blank" rel="noopener noreferrer">BlackHole</a></template>
       </MFooter>
     </MSection>
+    <MatLiveSettings :config="config" :platform="platform" :devices="audio" />
   </CfgSub>
 
   <CfgSub id="microphone" :title="$t('shell.microphone')">

@@ -5,6 +5,7 @@
 import { provideSettingsData } from 'foundation-ui/settings/provider.js'
 import { SETTING_META as sharedMeta, isChanged as sharedIsChanged } from 'foundation-ui/settings/meta.js'
 import { homesOf as sharedHomesOf } from 'foundation-ui/settings/displayTree.js'
+import { parseSettingsHash as sharedParseSettingsHash } from 'foundation-ui/settings/index.js'
 import { SEARCH_INDEX } from './searchIndex.js'
 import { LABELS } from './labels.js'
 import { ALIASES } from './aliases.js'
@@ -13,11 +14,25 @@ provideSettingsData({ searchIndex: SEARCH_INDEX, labels: LABELS, aliases: ALIASE
 
 export { SEARCH_INDEX, LABELS, ALIASES }
 
-// The source selector lives alongside the MAT switch in this fork.
-export const SETTING_META = Object.freeze({ ...sharedMeta, mat_source: { tier: 3, control: 'seg', def: 'objects' } })
-export const homesOf = (key) => sharedHomesOf(key === 'mat_source' ? 'mat_live' : key)
+// MAT belongs to Audio output in this fork. The shared display tree still lists the switch under Advanced.
+const matKeys = ['mat_live', 'mat_source']
+export const homesOf = (key) => matKeys.includes(key) ? [] : sharedHomesOf(key)
 export const homeOf = (key) => homesOf(key)[0] || null
+const matMeta = {
+  mat_source: { tier: 3, control: 'seg', def: 'objects' },
+}
+export const SETTING_META = Object.freeze({ ...sharedMeta, ...matMeta })
+
+export function resolveSettingPlace(place) {
+  if (place?.tab === 'display' && matKeys.includes(place.focus)) {
+    return SEARCH_INDEX.find(({ id }) => id === place.focus).params
+  }
+  return place
+}
+
+export const parseSettingsHash = (hash) => resolveSettingPlace(sharedParseSettingsHash(hash, SEARCH_INDEX))
+
 export function isChanged(key, value) {
-  if (key === 'mat_source') return !!value && value !== SETTING_META.mat_source.def
+  if (Object.hasOwn(matMeta, key)) return !!value && String(value) !== String(matMeta[key].def)
   return sharedIsChanged(key, value)
 }

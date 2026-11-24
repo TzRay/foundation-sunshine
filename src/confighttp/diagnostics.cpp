@@ -750,6 +750,18 @@ namespace confighttp::diagnostics {
           }
         }
       }
+      const auto reads = snapshot.timings.find("pipe_read");
+      const bool object_publisher = snapshot.leases &&
+          spatial_audio::mat_capture_process.owns_publisher(snapshot.publisher_pid, snapshot.publisher_created);
+      const bool desktop_switching = object_publisher && !spatial_audio::mat_capture_process.desktop_endpoint().empty();
+      // The switching publisher reports the current input directly. Pipe timing
+      // totals are published in batches, several seconds after audio starts.
+      const bool object_audio = snapshot.running && object_publisher && spatial_audio::mat_capture_process.has_object_audio() &&
+          (desktop_switching || (reads != snapshot.timings.end() && reads->second.samples));
+      output["objects_observed"] = object_audio;
+      if (desktop_switching) {
+        output["source"] = object_audio ? "objects" : "bed";
+      }
       if (config::audio.mat_source == "objects" && !snapshot.leases) {
         const auto error = spatial_audio::mat_capture_process.error();
         if (!error.empty()) {

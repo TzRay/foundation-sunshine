@@ -16,6 +16,8 @@ export function normalizeAudioDevices(payload) {
     id: text(d.id), name: text(d.name), adapter: text(d.adapter), description: text(d.description), state: text(d.state) || 'active',
     formFactor: text(d.form_factor), isDefault: d.default === true, isDefaultCommunications: d.default_communications === true,
     virtual: typeof d.virtual === 'string' ? d.virtual : '',
+    channels: d.channels, sampleRate: d.sample_rate, maxDynamicObjects: d.max_dynamic_objects,
+    nativeMat: d.mat_configured, bedCompatible: d.bed_compatible,
   })).filter((d) => d.id)
   const vb = payload.vb_cable || {}
   return {
@@ -32,6 +34,25 @@ export function normalizeAudioDevices(payload) {
       installed: vb.installed === true, state: text(vb.state) || 'missing', renderId: text(vb.render_id), captureId: text(vb.capture_id),
     },
   }
+}
+
+// Suggestions are read-only. The objects collector cannot identify the game's endpoint.
+export function matSourceAdvice(list, sink, status, source, virtualSink) {
+  const usable = usableDevices(list)
+  const confirmed = status?.endpoint_confirmed && ['ready', 'streaming'].includes(status?.source_state)
+    ? findDevice(usable, status.endpoint) : null
+  // The native manager can select an active MAT endpoint when a saved ID has disappeared.
+  const selected = sink ? findDevice(usable, sink) : null
+  const desktop = source === 'objects' && (virtualSink ? findDevice(usable, virtualSink) : selected)
+  const steamDesktop = desktop?.virtual === 'steam_streaming'
+  const device = (steamDesktop && desktop) || selected || confirmed || (!sink ? usable.find(d => d.isDefault) : null)
+  let mode = 'unknown'
+  if (device) {
+    if (device.nativeMat === true || (confirmed?.id === device.id && status.source === 'native')) mode = 'native'
+    else if (device.maxDynamicObjects > 0) mode = 'objects'
+    else if (device.maxDynamicObjects === 0 && device.bedCompatible === true) mode = 'bed'
+  }
+  return { device, confirmed, mode, steamDesktop }
 }
 
 /** Devices a person can pick: the ones that work now. */

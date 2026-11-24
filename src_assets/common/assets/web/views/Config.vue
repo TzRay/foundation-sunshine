@@ -31,8 +31,8 @@
 import { computed, h, inject, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { MBanner, MButton, MPage, MSkeleton, pinSpecForSetting, registerContext, showTip, useSettingsList, useSubpage, jumpToRow } from 'foundation-ui/vue'
-import { SEARCH_INDEX } from '../config/settingsData/index.js'
-import { DEFAULT_CATEGORY, DEFAULT_PLACE, PLACE_TABS, parentPlace, parseSettingsHash, settingsHash } from 'foundation-ui/settings/index.js'
+import { SEARCH_INDEX, parseSettingsHash, resolveSettingPlace } from '../config/settingsData/index.js'
+import { DEFAULT_CATEGORY, DEFAULT_PLACE, PLACE_TABS, parentPlace, settingsHash } from 'foundation-ui/settings/index.js'
 import { useSharedConfig } from '../composables/configStore.js'
 import { encoderTabsFor } from '../config/configTabs.js'
 import { lazyPane } from '../utils/lazyPane.js'
@@ -159,7 +159,7 @@ function goToValidation() {
 const landOn = (focus) => { if (focus) window.dispatchEvent(new CustomEvent('foundation-focus', { detail: { focus } })); if (focus) void jumpToRow({ selector: `.cfg-tab [data-cfg="${CSS.escape(focus)}"]` }) }
 
 const onHash = () => {
-  const target = parseSettingsHash(window.location.hash, SEARCH_INDEX)
+  const target = parseSettingsHash(window.location.hash)
   if (!target) return
   focus.value = target.focus || ''
   // inside the control panel's frame there is no shell stack: the page opens the tab and the section itself
@@ -174,12 +174,13 @@ const onHash = () => {
 const onFrameMessage = (event) => {
   const data = event.data
   if (!embedded || event.source !== window.parent || data?.type !== 'foundation-settings-go' || !data.tab) return
-  asGamepad.value = data.focus === 'ds5-block'
-  focus.value = data.focus || ''
-  tabNav.open(data.tab)
+  const target = resolveSettingPlace(data)
+  asGamepad.value = target.focus === 'ds5-block'
+  focus.value = target.focus || ''
+  tabNav.open(target.tab)
   subNav.current.value = ''
-  if (data.sub) nextTick(() => openSub(data.sub, data.tab))
-  if (data.focus) landOn(data.focus)
+  if (target.sub) nextTick(() => openSub(target.sub, target.tab))
+  if (target.focus) landOn(target.focus)
 }
 onMounted(async () => {
   window.addEventListener('message', onFrameMessage)

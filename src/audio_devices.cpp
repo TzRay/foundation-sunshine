@@ -59,7 +59,7 @@ namespace audio_devices {
     nlohmann::json
     endpoint_json(const endpoint_t &endpoint) {
       const auto kind = classify_virtual(endpoint);
-      return {
+      nlohmann::json result = {
         { "id", endpoint.id },
         { "name", endpoint.name },
         { "adapter", endpoint.adapter },
@@ -70,6 +70,12 @@ namespace audio_devices {
         { "default_communications", endpoint.is_default_communications },
         { "virtual", kind.empty() ? nlohmann::json(nullptr) : nlohmann::json(std::string(kind)) },
       };
+      if (endpoint.channels) result["channels"] = *endpoint.channels;
+      if (endpoint.sample_rate) result["sample_rate"] = *endpoint.sample_rate;
+      if (endpoint.max_dynamic_objects) result["max_dynamic_objects"] = *endpoint.max_dynamic_objects;
+      if (endpoint.mat_configured) result["mat_configured"] = *endpoint.mat_configured;
+      if (endpoint.bed_compatible) result["bed_compatible"] = *endpoint.bed_compatible;
+      return result;
     }
   }  // namespace
 

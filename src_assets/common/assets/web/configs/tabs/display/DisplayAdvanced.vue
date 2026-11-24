@@ -7,7 +7,6 @@ import CfgExpert from '../../../components/cfg/CfgExpert.vue'
 import VddPrerequisiteNotice from '../../../components/common/VddPrerequisiteNotice.vue'
 import AdapterNameSelector from '../audiovideo/AdapterNameSelector.vue'
 import NvidiaVsyncCard from '../audiovideo/NvidiaVsyncCard.vue'
-import MatLiveSettings from '../audiovideo/MatLiveSettings.vue'
 
 // 高级: the settings most people never touch, each in the part it belongs to. 捕获 (the method, the frame conversion, WGC), 显卡, 兼容性, 同步与特殊, and one button that restores the default of
 // every setting of this page. An expert mode of a future platform hides this place and the 高级 expanders of the other pages.
@@ -98,7 +97,6 @@ const openApps = () => { window.location.href = '/apps' }
     <MGroup>
       <NvidiaVsyncCard :config="config" :platform="platform" />
     </MGroup>
-    <MatLiveSettings :config="config" />
   </MSection>
 
   <MSection :title="x.sections.advanced.reset">

@@ -19,7 +19,7 @@ test('the page has one CfgSub for each place of the tree, in the files of the pl
 })
 
 test('every setting the page draws is at the place of its home in the tree (the search index is generated from the page)', () => {
-  const display = SEARCH_INDEX.filter((e) => e.params.tab === 'display' || e.id === 'mat_live')
+  const display = SEARCH_INDEX.filter((e) => e.params.tab === 'display')
   assert.ok(display.length >= Object.values(LEGACY_DISPLAY_KEYS).flat().length - 2, 'the page still has the settings of the old pages')
   for (const entry of display) assert.equal(homeOf(entry.id)?.place, entry.params.sub, `${entry.id} is drawn at ${entry.params.sub}, the tree puts it at ${homeOf(entry.id)?.place}`)
 })

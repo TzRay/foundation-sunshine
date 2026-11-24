@@ -787,7 +787,9 @@ main(int argc, char *argv[]) {
   // rtsp_stream do depend on the probe (codec support flags, YUV444 support),
   // so they stay behind it.
 #ifdef _WIN32
-  if (config::audio.mat_live && config::audio.stream && config::audio.mat_source == "objects") spatial_audio::mat_capture_process.start();
+  if (config::audio.mat_live && config::audio.stream && config::audio.mat_source == "objects") {
+    spatial_audio::mat_capture_process.start(config::audio.virtual_sink.empty() ? config::audio.sink : config::audio.virtual_sink);
+  }
 #endif
   crash::context::set_phase(crash::context::phase_e::listeners);
   std::thread configThread { confighttp::start };

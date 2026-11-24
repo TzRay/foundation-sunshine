@@ -3,8 +3,10 @@
 Sunshine 可以串流 Windows 播放端点产生的原生 Dolby MAT。配套的 Moonlight V+ 在 Android 上使用 AudioTrack 输出 IEC 载波。[Moonlight V+](https://github.com/TzRay/moonlight-vplus)
 
 1. 在 Windows 上构建并安装与主机配套的采集组件。安装程序为当前用户注册 `Sunshine MAT PCM` 管理任务。[构建与安装说明](../tools/sonic-mat-live/README.md)
-2. 在 Sunshine 音频设置中启用 MAT。转发 Windows 原生输出时选择 `mat_source = native`，并将对应播放端点配置为 Dolby Atmos for home theater。采集 48 kHz PCM 声道床时选择 `mat_source = bed`。`audio_sink` 可以是端点名称或 ID，留空时跟随默认输出。
+2. 在 Sunshine「音频 → 音频输出」中启用「MAT 音频（实验）」。转发 Windows 原生输出时选择 `mat_source = native`，并将对应播放端点配置为 Dolby Atmos for home theater。采集 48 kHz PCM 声道床时选择 `mat_source = bed`。`audio_sink` 可以是端点名称或 ID，留空时跟随默认输出。
 3. 在客户端选用实时 MAT 后建立串流。已有会话占用音源时，主机返回可重试的 `503`。冷启动使用 12 秒预算，客户端从首次 MAT `DESCRIBE` 开始共等待 15 秒。
+
+使用 Steam 时，在「串流时的虚拟扬声器」选 Steam Streaming Speakers，并选「空间音频对象」。桌面声音以该端点实际的 PCM 声道组成 MAT，游戏向 Steam 提交动态对象后使用对象音频和位置，退出游戏后恢复桌面声。三段共用一次 MAT 连接。游戏单独指定输出时也应选择 Steam；耳机杜比模式下，桌面输入通常是双声道。
 
 端点或混音格式变化时，主机和支持恢复的客户端可在同一视频会话中切换音频代。恢复先尝试原管道，重新唤醒管理器和取得替换源共用 10 秒预算。主动停止采集会发送 EOS，客户端排空已缓存的音频。
 

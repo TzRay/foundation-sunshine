@@ -94,7 +94,7 @@ class NativeSession {
         require(qpc > 0, "Native MAT completion clock");
         progress = GetTickCount64();
         std::lock_guard lock(pipe_.mutex);
-        const bool current_source = source.phase() == 2 && (std::string_view(sourceKind_) != "loopback-bed" || Qpc() - qpc < receiver::hz() / 10);
+        const bool current_source = source.phase() == 2 && (!endpoint_clocked() || Qpc() - qpc < receiver::hz() / 10);
         bool first = !pipe_.ready && current_source;
         pipe_.ready = pipe_.ready || current_source;
         pipe_.encoder = domain_;
@@ -179,7 +179,7 @@ public:
       require(data_ && cancel_, "Native queue events");
       auto dup = [&](HANDLE h, DWORD access = 0) {auto copy=DuplicateTo(engine_,h,access);remote_.push_back(copy);return copy; };
       spatial_stream::Args args { sizeof(args), spatial_stream::streamVersion, dup(input_map_), dup(data_), dup(cancel_), dup(GetCurrentProcess(), SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION), dup(output_map_), domain, epoch, { nonce[0], nonce[1] }, native_mat_guard::created(GetCurrentProcess()), GetCurrentProcessId(), 0, 0, 0 };
-      args.sourceDriven = std::string_view(sourceKind) == "loopback-bed";
+      args.sourceDriven = endpoint_clocked();
       require(vendorDirectory.size() < std::size(args.vendorDirectory), "Dolby Access directory length");
       wmemcpy(args.vendorDirectory, vendorDirectory.c_str(), vendorDirectory.size() + 1);
       arguments_ = RemoteCopy(engine_, &args, sizeof(args));
@@ -193,6 +193,9 @@ public:
     }
   }
   ~NativeSession() { cleanup(); }
+  bool endpoint_clocked() const {
+    return std::string_view(sourceKind_) == "loopback-bed" || std::string_view(sourceKind_) == "desktop-objects";
+  }
   bool
   send(const receiver::Slot &packet) {
     bool accepted = sonic_live::enqueue_native(*input_, packet, data_);

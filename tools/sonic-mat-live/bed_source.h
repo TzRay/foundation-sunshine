@@ -209,12 +209,12 @@ namespace sonic_live {
     uint64_t
     buffered_frames() const { return queued_frames_; }
     bool
-    next(BedBlock &block) {
+    next(BedBlock &block, DWORD wait_ms = 20) {
       if (!capture_started_) throw std::runtime_error("BED_SOURCE_NOT_RUNNING");
       keep_silent_render_active();
       collect();
-      if (queued_frames_ < receiver::frames) {
-        if (WaitForSingleObject(event_.value, 20) == WAIT_FAILED) throw std::runtime_error("BED_CAPTURE_WAIT");
+      if (queued_frames_ < receiver::frames && wait_ms) {
+        if (WaitForSingleObject(event_.value, wait_ms) == WAIT_FAILED) throw std::runtime_error("BED_CAPTURE_WAIT");
         keep_silent_render_active();
         collect();
       }

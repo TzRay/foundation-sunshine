@@ -137,6 +137,53 @@ namespace {
     return found;
   }
   std::wstring
+  output_identity(IMMDevice &device) {
+    LPWSTR id = nullptr;
+    check(device.GetId(&id), "Selected output ID");
+    std::wstring out(id);
+    CoTaskMemFree(id);
+    // Include the mix format in the desired identity so a format change causes
+    // an orderly new epoch, just like a device or audiodg replacement.
+    Ptr<IAudioClient> client;
+    check(device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client), "Output format client");
+    WAVEFORMATEX *format = nullptr;
+    check(client->GetMixFormat(&format), "Output mix format");
+    std::string bytes(reinterpret_cast<char *>(format), sizeof(WAVEFORMATEX) + format->cbSize);
+    CoTaskMemFree(format);
+    return out + L"|" + std::to_wstring(receiver::fnv(2166136261u, bytes.data(), bytes.size()));
+  }
+
+  std::wstring
+  bed_endpoint(const std::wstring &configured) {
+    Ptr<IMMDeviceEnumerator> enumerator;
+    check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Manager endpoints");
+    Ptr<IMMDevice> selected;
+    if (configured.empty() || configured == L"default") {
+      check(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &selected), "Default PCM bed output");
+      return output_identity(*selected.Get());
+    }
+    if (SUCCEEDED(enumerator->GetDevice(configured.c_str(), &selected))) {
+      return output_identity(*selected.Get());
+    }
+
+    Ptr<IMMDeviceCollection> devices;
+    check(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices), "Active PCM bed outputs");
+    UINT count = 0;
+    check(devices->GetCount(&count), "PCM bed output count");
+    for (UINT index = 0; index < count; ++index) {
+      Ptr<IMMDevice> device;
+      Ptr<IPropertyStore> properties;
+      if (FAILED(devices->Item(index, &device)) || FAILED(device->OpenPropertyStore(STGM_READ, &properties))) continue;
+      PROPVARIANT name {};
+      const bool matches = SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &name)) &&
+        name.vt == VT_LPWSTR && _wcsicmp(name.pwszVal, configured.c_str()) == 0;
+      PropVariantClear(&name);
+      if (matches) return output_identity(*device.Get());
+    }
+    throw std::runtime_error("Configured PCM bed audio output not found");
+  }
+
+  std::wstring
   endpoint(const std::wstring &current) {
     Ptr<IMMDeviceEnumerator> enumerator;
     check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)), "Manager endpoints");
@@ -173,19 +220,7 @@ namespace {
     require(!chosen.empty(), "No active MAT output found. Connect a compatible HDMI/DP device and enable Dolby Atmos for home theater.");
     Ptr<IMMDevice> selected;
     check(enumerator->GetDevice(chosen.c_str(), &selected), "Selected MAT output");
-    LPWSTR id = nullptr;
-    check(selected->GetId(&id), "Selected output ID");
-    std::wstring out(id);
-    CoTaskMemFree(id);
-    // Include the mix format in the desired identity so a format change causes
-    // an orderly new epoch, just like a device or audiodg replacement.
-    Ptr<IAudioClient> client;
-    check(selected->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client), "Output format client");
-    WAVEFORMATEX *format = nullptr;
-    check(client->GetMixFormat(&format), "Output mix format");
-    std::string bytes(reinterpret_cast<char *>(format), sizeof(WAVEFORMATEX) + format->cbSize);
-    CoTaskMemFree(format);
-    return out + L"|" + std::to_wstring(receiver::fnv(2166136261u, bytes.data(), bytes.size()));
+    return output_identity(*selected.Get());
   }
   uint64_t
   now_ms() {
@@ -431,7 +466,7 @@ RunBedManager(int argc, wchar_t **argv) {
           status = "waiting_host";
         else {
           source_enabled = true;
-          const auto selected = endpoint(endpointId);
+          const auto selected = sourceKind == "bed" ? bed_endpoint(wide(values["audio_sink"])) : endpoint(endpointId);
           endpointId = selected.substr(0, selected.find(L'|'));
           audio = engine();
           if (!audio.pid) {

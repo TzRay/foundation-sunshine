@@ -75,8 +75,8 @@ import QRCode from 'qrcode'
 import { trackEvents, setTelemetryContext } from '../config/telemetry.js'
 import { answerRedactRequests, announcementTexts, feedbackTexts, isCompactNav, MSheet, MFeedbackButton, openFeedbackHere, homeTexts, MContextProvider, useTelemetryConsent, MErrorHost, installErrorHandlers, setErrorContext, startAutoReport, MPageLoading, useNotify, useSystemNotices, useFeedbackReplies, MStatusBell, MPage, MGroup, MItem, MSection, MIcon, MBrand, MCaption, MCaptionVersion, MCaptionBack, MBackChip, useCaptionRoom, createJumpHistory, useBackVariant, showsButton, showsChip, captionTexts, MCoachMarks, MPairPrompt, MPinHost, pinSpecForPage, pinTexts, pinToHome, isPinnedOnHome, createPairingPending, MSnackbar, connectTexts, useConnectDialog, MUnifiedSearch, useUnifiedSearch, requestPageFilter, searchTexts, actionDocs, settingDocs, clientDocs, appDocs, tileDocs, addTileToHome, MHostOffline, useHostConnection, MButton, MContextMenu, MNavList, MScene, resetTexts, aboutTexts, latencyClockTexts, statusTexts, networkOverviewTexts, doctorTexts, testToolTexts, createNav, useAnnouncements, MAnnouncementButton, MAnnouncementPopup, ackedAt, useAppearance, useSettingsList, useErrors, useDeveloperMode, DevReportHost, registerDevReport } from 'foundation-ui/vue'
 import { afterCheck, afterOpened, noticeView, readNotice, writeNotice } from 'foundation-ui/update'
-import { SEARCH_INDEX } from '../config/settingsData/index.js'
-import { categoryOfRow, labelOf, parseSettingsHash, rowIdOf, settingsHash } from 'foundation-ui/settings/index.js'
+import { SEARCH_INDEX, parseSettingsHash } from '../config/settingsData/index.js'
+import { categoryOfRow, labelOf, rowIdOf, settingsHash } from 'foundation-ui/settings/index.js'
 import { canOpenBigScreen, openBigScreenOnHost } from '../composables/openBigScreen.js'
 import ShellUtils from '../components/layout/ShellUtils.vue'
 import { streamTimerTexts } from './streamTimerTexts.js'
@@ -273,7 +273,7 @@ const nav = createNav({
     const id = hashPage(location.hash) || idFromPath(location.pathname)
     // the configuration opens on the tab (and setting) that the address names
     if (id === 'config') {
-      const params = parseSettingsHash(location.hash, SEARCH_INDEX) || { tab: 'general' }
+      const params = parseSettingsHash(location.hash) || { tab: 'general' }
       const place = placeOf(params)
       return [place ? { id: place } : { id, params }]
     }

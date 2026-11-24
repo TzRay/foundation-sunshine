@@ -23,6 +23,11 @@ Reads the render and capture endpoints through the MMDevice API
 (`IMMDeviceEnumerator::EnumAudioEndpoints`, `GetDefaultAudioEndpoint`). It only
 reads: no endpoint is opened for audio, no default is changed.
 
+Active render endpoints can also report `channels`, `sample_rate`, `bed_compatible`,
+`max_dynamic_objects` and `mat_configured`. Missing fields mean the corresponding
+query was unavailable. Object capacity is a device limit. `mat_configured` reports
+whether the active Windows spatial format is Dolby Atmos for Home Theater.
+
 Response (`version` 1):
 
 ```json

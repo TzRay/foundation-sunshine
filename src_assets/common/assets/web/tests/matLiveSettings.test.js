@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { matSourceAdvice, normalizeAudioDevices } from '../utils/audioDevices.js'
 import { useConfig } from '../composables/useConfig.js'
 import { matLiveFailureStage, useMatLiveStatus } from '../composables/useMatLiveStatus.js'
 import { resetBootstrapDataCache } from '../config/bootstrapData.js'
@@ -123,4 +124,25 @@ test('streaming details retain the confirmed endpoint and the first delivery fai
   assert.equal(matLiveFailureStage({ first_error_stage: 'pipe_restart' }), 'audio_recovery')
   assert.equal(matLiveFailureStage({ first_error_stage: 'unexpected-new-stage' }), 'unknown')
   state.dispose()
+})
+
+test('MAT advice uses the selected endpoint and confirmed capture, including stale device IDs', () => {
+  const steam = { id: 'steam', state: 'active', virtual: 'steam_streaming', maxDynamicObjects: 128 }
+  assert.equal(matSourceAdvice([steam], 'missing', null, 'objects', 'steam').device, steam)
+  assert.equal(matSourceAdvice([steam], 'missing', null, 'native', 'steam').steamDesktop, false)
+  const { render } = normalizeAudioDevices({ render: [
+    { id: 'hdmi', name: 'Monitor', max_dynamic_objects: 20 },
+    { id: 'steam', name: 'Steam', channels: 6, sample_rate: 48000, bed_compatible: true, max_dynamic_objects: 0 },
+    { id: 'old', name: 'Old API', default: true },
+  ] })
+  const active = { source: 'native', source_state: 'ready', endpoint_confirmed: true, endpoint: 'hdmi' }
+  assert.equal(matSourceAdvice(render, 'Monitor', active).mode, 'native')
+  assert.equal(matSourceAdvice(render, 'retired endpoint', active).device.id, 'hdmi')
+  assert.equal(matSourceAdvice(render, 'Steam', active).mode, 'bed')
+  assert.equal(matSourceAdvice(render, 'hdmi', null).mode, 'objects')
+  assert.equal(matSourceAdvice(render, 'hdmi', { ...active, source_state: 'error' }).mode, 'objects')
+  assert.equal(matSourceAdvice(render, '', null).mode, 'unknown')
+  assert.equal(matSourceAdvice(render, 'missing', null).mode, 'unknown')
+  assert.equal(matSourceAdvice([{ ...render[0], nativeMat: true }], 'hdmi', null).mode, 'native')
+  assert.equal(matSourceAdvice([{ ...render[1], bedCompatible: false }], 'steam', null).mode, 'unknown')
 })

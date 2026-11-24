@@ -296,6 +296,7 @@ list(PREPEND PLATFORM_LIBRARIES
         ntdll
         ole32
         oleaut32
+        runtimeobject
         taskschd
         wevtapi
         pdh

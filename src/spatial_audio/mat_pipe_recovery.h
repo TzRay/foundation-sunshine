@@ -5,22 +5,26 @@
 #ifdef _WIN32
 namespace spatial_audio {
   // A null replacement means the current authenticated pipe and its route
-  // survived the restart barrier. Only a recoverable disconnect needs demand.
+  // survived the restart barrier and reuse validation.
   template<class Pipe, class Wake, class Reuse>
-  std::unique_ptr<Pipe> recover_mat_pipe(Pipe &old, std::chrono::steady_clock::time_point deadline,
+  std::unique_ptr<Pipe> recover_mat_pipe(Pipe *old, std::chrono::steady_clock::time_point deadline,
     const std::function<bool()> &cancelled, Wake wake, Reuse reuse) {
     require(!cancelled() && std::chrono::steady_clock::now() < deadline, "MAT source recovery deadline or cancellation");
-    old.cancel_when(cancelled);
-    if (old.restart(deadline)) {
-      try {
-        reuse();
-        if (old.owners_alive()) return {};
-      } catch (...) {
-        if (cancelled() || old.owners_alive()) throw;
-      }
-    } else if (cancelled()) throw std::runtime_error("MAT source replacement cancelled");
-    else if (!old.can_reprepare()) throw MatSourceBlocked("MAT source failure is not safe to reprepare");
-    old.stop();
+    // SUSPEND has already released the old reader. Both paths authenticate
+    // the new subscription against the same remaining recovery budget.
+    if (old) {
+      old->cancel_when(cancelled);
+      if (old->restart(deadline)) {
+        try {
+          reuse();
+          if (old->owners_alive()) return {};
+        } catch (...) {
+          if (cancelled() || old->owners_alive()) throw;
+        }
+      } else if (cancelled()) throw std::runtime_error("MAT source replacement cancelled");
+      else if (!old->can_reprepare()) throw MatSourceBlocked("MAT source failure is not safe to reprepare");
+      old->stop();
+    }
     require(!cancelled() && std::chrono::steady_clock::now() < deadline, "MAT source replacement deadline or cancellation");
     try { wake(deadline, cancelled); }
     catch (const MatEncoderUnavailable &e) { throw MatSourceBlocked(e.what()); }

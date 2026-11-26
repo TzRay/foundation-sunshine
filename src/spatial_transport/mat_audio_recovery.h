@@ -58,7 +58,7 @@ namespace spatial_transport {
     uint32_t issued_ssrc_ = 0, installed_generation_ = 0;
     uint64_t session_epoch_ = 0;
     MAT_BACKGROUND background_ {};
-    bool background_reply_ = false;
+    bool background_reply_ = false, resume_pending_ = false;
     std::atomic<uint32_t> background_serial_ {0};
     MAT_AUDIO_RECOVERY active_ {};
     std::deque<MAT_AUDIO_RECOVERY> outbound_;
@@ -76,9 +76,15 @@ namespace spatial_transport {
     bool receive_background(const MAT_BACKGROUND &m);
     std::optional<MAT_BACKGROUND> take_background_reply();
     // Only the producer can confirm that every submitted copy has been retired.
-    template<class Drain, class Cancel>
-    bool wait_background(Drain drain, Cancel stopping) {
+    template<class Release, class Drain, class Cancel>
+    bool wait_background(Release release, Drain drain, Cancel stopping) {
       std::unique_lock lock(mutex_);
+      if (phase_ == Phase::pausing || phase_ == Phase::restarting) {
+        // RESUME may overtake a queued SUSPEND before this worker runs.
+        lock.unlock();
+        release();
+        lock.lock();
+      }
       if (phase_ == Phase::pausing) {
         auto serial = background_.serial;
         lock.unlock();
@@ -124,5 +130,21 @@ namespace spatial_transport {
       return !cancelled() && phase_ != Phase::blocked;
     }
     std::optional<MAT_AUDIO_RECOVERY> take_outbound();
+    template<class Send>
+    bool send_pending_controls(bool background_negotiated, Send send) {
+      if (background_negotiated) {
+        if (auto reply = take_background_reply()) {
+          uint8_t wire[MAT_BACKGROUND_BYTES];
+          MatBackgroundEncode(wire, &*reply);
+          if (!send(MAT_BACKGROUND_PTYPE, wire, sizeof(wire), "MAT background state")) return false;
+        }
+      }
+      while (auto message = take_outbound()) {
+        uint8_t wire[MAT_RECOVERY_V2_BYTES];
+        MatRecoveryEncode(wire, &*message);
+        if (!send(MAT_RECOVERY_PACKET_TYPE, wire, MatRecoverySize(&*message), "MAT audio recovery")) return false;
+      }
+      return true;
+    }
   };
 }

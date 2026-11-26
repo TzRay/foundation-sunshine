@@ -2685,21 +2685,13 @@ namespace stream {
           }
           else {
             if (session->config.audio.mat_live_recovery) {
-              if (auto reply = session->audio.recovery.take_background_reply()) {
-                uint8_t wire[MAT_BACKGROUND_BYTES];
-                MatBackgroundEncode(wire, &*reply);
-                if (send_control_payload(session, MAT_BACKGROUND_PTYPE,
-                    std::string_view(reinterpret_cast<const char *>(wire), sizeof(wire)), "MAT background state") < 0)
-                  session::stop(*session, session::stop_reason_e::audio_ended);
-              }
-              while (auto recovery = session->audio.recovery.take_outbound()) {
-                uint8_t wire[MAT_RECOVERY_V2_BYTES];
-                MatRecoveryEncode(wire, &*recovery);
-                if (send_control_payload(session, MAT_RECOVERY_PACKET_TYPE,
-                    std::string_view(reinterpret_cast<const char *>(wire), MatRecoverySize(&*recovery)), "MAT audio recovery") < 0) {
-                  session::stop(*session, session::stop_reason_e::audio_ended);
-                  break;
-                }
+              if (!session->audio.recovery.send_pending_controls(session->config.audio.mat_background_pause,
+                    [session](uint16_t type, const uint8_t *wire, size_t size, const char *name) {
+                      return send_control_payload(session, type, std::string_view(reinterpret_cast<const char *>(wire), size), name) >= 0;
+                    })) {
+                session::stop(*session, session::stop_reason_e::audio_ended);
+                ++pos;
+                continue;
               }
             }
             if (session->config.mlFeatureFlags & ML_FF_HOST_SESSION_STATE) {
@@ -4799,7 +4791,7 @@ namespace stream {
 #if defined(_WIN32)
     auto &old = session->config.audio.mat_live;
     auto *pipe = dynamic_cast<spatial_audio::NativeMatPipeSource *>(old->source.get());
-    if (!pipe || !pipe->supports_restart()) {
+    if (old->source && (!pipe || !pipe->supports_restart())) {
       session->audio.recovery.fail_if_current(MAT_RECOVERY_BLOCKED, serial);
       return false;
     }
@@ -4832,7 +4824,7 @@ namespace stream {
     uint32_t failure_reason = MAT_RECOVERY_RETRYABLE;
     try {
       try {
-        if (auto replacement = spatial_audio::recover_mat_pipe(*pipe, deadline, cancelled, [&old](auto until, const auto &stop) {
+        if (auto replacement = spatial_audio::recover_mat_pipe(pipe, deadline, cancelled, [&old](auto until, const auto &stop) {
               old->capture->ensure_ready(spatial_audio::MatSessionSource::Pipe::acquire, until, stop);
             }, [&] {
               old->capture->verify(*pipe);
@@ -5061,7 +5053,7 @@ namespace stream {
             // The audio owner stays alive during cooldown/blocked. Video and
             // control have their own lifetimes; global cancellation still wins.
             if (!session->audio.recovery.wait_retry(stopping)) break;
-            if (!session->audio.recovery.wait_background([&] {
+            if (!session->audio.recovery.wait_background([&] { session->config.audio.mat_live->release_background_reader(); }, [&] {
                   return session->audio.mat_progress.wait(submitted, std::chrono::steady_clock::now() + mat_send_timeout, stopping);
                 }, stopping)) continue;
           }

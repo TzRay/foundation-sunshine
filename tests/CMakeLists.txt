@@ -8,6 +8,12 @@ include_directories("${CMAKE_SOURCE_DIR}")
 enable_testing()
 
 if (WIN32)
+    add_executable(mat_announce_tests mat-live/announce_test.cpp
+            ${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/RtspParser.c)
+    target_link_libraries(mat_announce_tests PRIVATE Boost::asio OpenSSL::Crypto bcrypt advapi32 ws2_32 mswsock)
+    set_target_properties(mat_announce_tests PROPERTIES CXX_STANDARD 23 LINK_SEARCH_START_STATIC 1)
+    add_test(NAME mat_announce_tests COMMAND mat_announce_tests)
+
     # Standalone MAT sender tests use a mock consumer, never an audio device.
     set(MAT_RECEIVER_TEST_SOURCES
             ${CMAKE_SOURCE_DIR}/third-party/moonlight-common-c/src/MatLivePlayback.c

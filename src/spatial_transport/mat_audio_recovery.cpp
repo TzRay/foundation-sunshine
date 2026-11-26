@@ -103,7 +103,7 @@ namespace spatial_transport {
     if (phase_ == Phase::blocked) return;
     if (phase_ == Phase::failed && reason != MAT_RECOVERY_BLOCKED) return;
     phase_ = reason == MAT_RECOVERY_BLOCKED ? Phase::blocked : Phase::failed;
-    if (phase_ == Phase::blocked && background_.verb == MAT_BG_RESUMING) {
+    if (phase_ == Phase::blocked && resume_pending_) {
       // A source can become permanently unavailable before PREPARE exists.
       // A v2 FAIL for the fenced generation cannot acknowledge that outcome.
       background_.verb = MAT_BG_BLOCKED;
@@ -154,7 +154,7 @@ namespace spatial_transport {
       return true;
     }
     background_.verb = m.verb == MAT_BG_SUSPEND ? MAT_BG_SUSPENDED : MAT_BG_RESUMING;
-    background_reply_ = m.verb == MAT_BG_RESUME;
+    resume_pending_ = background_reply_ = m.verb == MAT_BG_RESUME;
     phase_ = m.verb == MAT_BG_SUSPEND ? Phase::pausing : Phase::restarting;
     if (phase_ == Phase::pausing) background_drain_deadline_ = Clock::now() + std::chrono::milliseconds(MAT_RECOVERY_TIMEOUT_MS);
     outbound_.clear();
@@ -209,6 +209,7 @@ namespace spatial_transport {
     }
     else if (m.clientPort == active_.clientPort && m.verb == MAT_RECOVERY_STABLE && phase_ == Phase::playing) {
       attempts_ = 0;
+      resume_pending_ = false;
     }
     else return false;
     changed_.notify_all();

@@ -4814,12 +4814,13 @@ namespace stream {
       try {
         if (auto replacement = spatial_audio::recover_mat_pipe(*pipe, deadline, cancelled, [&old](auto until, const auto &stop) {
               old->capture->ensure_ready(spatial_audio::MatSessionSource::Pipe::acquire, until, stop);
+            }, [&] {
+              old->capture->verify(*pipe);
+              old->capture->ensure_ready(spatial_audio::MatSessionSource::Pipe::reuse, deadline, cancelled);
             })) {
           old->capture->verify(*replacement);
           old->source = std::move(replacement);
           BOOST_LOG(info) << "MAT audio recovery acquired a new authenticated source lease";
-        } else {
-          old->capture->ensure_ready(spatial_audio::MatSessionSource::Pipe::reuse, deadline, cancelled);
         }
       } catch (const spatial_audio::MatSourceBlocked &) {
         failure_reason = MAT_RECOVERY_BLOCKED;

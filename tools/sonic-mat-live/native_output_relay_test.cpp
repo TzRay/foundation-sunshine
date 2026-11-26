@@ -1,4 +1,5 @@
 #include "native_output_relay.h"
+#include "native_output_watchdog.h"
 #include <cstdio>
 
 static void check(bool okay, const char *why) { require(okay, why); }
@@ -118,6 +119,35 @@ int main() {
       sonic_live::mat_exit_code(true, false, true, false, false, 1) == 1 &&
       sonic_live::mat_exit_code(true, true, true, false, true, 1) == 1,
       "unknown startup failure, failed route restoration, and unclean started helper remain nonretryable");
+    sonic_live::NativeOutputWatchdog watch;
+    check(!watch.expired(5000), "idle without source");
+    watch.submit(false);
+    watch.output(1);
+    check(!watch.expired(9000), "warm-up does not turn half a cycle into full input");
+    watch.submit(false);
+    check(!watch.expired(9001), "complete input arms watchdog");
+    watch.submit(false);
+    check(watch.expired(11001), "additional input cannot extend an outstanding deadline");
+    watch.wait_for_pcm();
+    check(!watch.expired(15000), "endpoint loss suspends watchdog");
+    watch.submit(false);
+    check(!watch.expired(15001), "fresh PCM gets a full deadline");
+    watch.output(2);
+    check(!watch.expired(16000) && watch.expired(18000), "one outstanding cycle after progress");
+    watch.output(2);
+    check(!watch.expired(21000), "all submitted source cycles completed");
+    watch.submit(true);
+    check(!watch.expired(22000) && watch.expired(24000), "drain has a deadline");
+    Shared encoded;
+    Cycle sample {};
+    encoded.playing = encoded.ready = true;
+    for (unsigned n = 0; n < 4; ++n) check(encoded.queue_encoded(sample.bytes, n + 1, n + 1), "objects/bed lease first four cycles");
+    check(!encoded.queue_encoded(sample.bytes, 5, 5) && encoded.lease_failed && !encoded.failed && encoded.ready &&
+      encoded.budget_depth == 4, "fifth cycle only fails the objects/bed lease");
+    encoded.queue.clear();
+    encoded.lease_failed = false;
+    encoded.playing = true;
+    check(encoded.queue_encoded(sample.bytes, 6, 6) && encoded.queue.front().qpc == 6, "next lease receives new cycles");
     publish_burst();
     publish_blocked_or_closed();
     publish_age_budget();

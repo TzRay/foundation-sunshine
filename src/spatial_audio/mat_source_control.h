@@ -64,7 +64,8 @@ namespace spatial_audio {
     }
     void verify(const NativeMatPipeSource &pipe) const override {
       const auto &id = pipe.identity();
-      require(mat_capture_process.owns_publisher(id.publisher_pid, id.publisher_created),
+      require(selection_ && selection_ == mat_capture_process.desktop_selection() &&
+        mat_capture_process.owns_publisher(id.publisher_pid, id.publisher_created),
         "The active MAT pipe belongs to a different source");
     }
   };

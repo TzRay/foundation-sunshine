@@ -20,7 +20,7 @@ namespace spatial_audio {
       HANDLE objects_active = nullptr;
       std::shared_ptr<MatDesktopEndpoint> desktop;
       std::string error;
-      bool encoder_missing = false;
+      MatEncoderFailure encoder_failure = MatEncoderFailure::none;
       ~State() {
         if (process) CloseHandle(process);
         if (stop) CloseHandle(stop);
@@ -28,6 +28,7 @@ namespace spatial_audio {
       }
     };
     std::atomic<std::shared_ptr<State>> state_;
+    std::mutex start_mutex_;
 
     static std::wstring
     session_user() {
@@ -61,13 +62,18 @@ namespace spatial_audio {
     ~MatCaptureProcess() { stop(); }
     void
     start() {
-      if (state_.load()) return;
+      std::lock_guard start_lock(start_mutex_);
+      if (const auto prior = state_.load()) {
+        // Only an explicit start can replace a failed or cancelled launch.
+        if (failure().message.empty()) return;
+        if (prior->stop) SetEvent(prior->stop);
+      }
       auto state = std::make_shared<State>();
       try {
         const auto host = std::filesystem::path(native_mat_guard::image(GetCurrentProcess()));
         const auto image = host.parent_path() / L"tools/mat-capture/sunshine-plugin-mat-capture.exe";
         if (!std::filesystem::exists(image)) {
-          state->encoder_missing = true;
+          state->encoder_failure = MatEncoderFailure::missing;
           throw std::runtime_error("The installed Sunshine MAT capture component is missing.");
         }
         if (!mat_installed_image(image)) throw std::runtime_error("MAT capture is missing or outside a protected installation. Reinstall Sunshine.");
@@ -143,15 +149,18 @@ namespace spatial_audio {
     }
     void
     stop() {
+      std::lock_guard start_lock(start_mutex_);
       if (const auto state = state_.load(); state && state->stop) SetEvent(state->stop);
     }
     std::string desktop_endpoint() const {
-      const auto state = state_.load();
-      return state && state->desktop ? state->desktop->active() : std::string{};
+      const auto desktop = desktop_selection();
+      return desktop ? desktop->active() : std::string{};
     }
     std::shared_ptr<MatDesktopEndpoint> desktop_selection() const {
       const auto state = state_.load();
-      return state ? state->desktop : nullptr;
+      if (!state) return {};
+      std::lock_guard lock(state->mutex);
+      return state->desktop;
     }
     bool has_object_audio() const {
       const auto state = state_.load();
@@ -172,18 +181,25 @@ namespace spatial_audio {
       const auto state = state_.load();
       if (!state) return {};
       std::lock_guard lock(state->mutex);
-      if (!state->error.empty()) return {state->error, state->encoder_missing ? MatEncoderFailure::missing : MatEncoderFailure::none};
+      if (!state->error.empty()) return {state->error, state->encoder_failure};
       if (state->process && WaitForSingleObject(state->process, 0) == WAIT_OBJECT_0) {
         DWORD code = 1;
         if (!GetExitCodeProcess(state->process, &code))
-          return {"MAT capture exit status unavailable (Windows error " + std::to_string(GetLastError()) + ")."};
-        if (code == 4) return {"MAT cannot identify a single Windows audio engine on this setup."};
-        if (code == 3) return {"This Windows audio engine or Dolby Access version is not supported for MAT.", MatEncoderFailure::incompatible};
-        if (code == 1 && state->desktop) {
-          const auto first = state->desktop->reported_error();
-          if (!first.empty()) return {"MAT capture stopped (code 1): " + first};
+          state->error = "MAT capture exit status unavailable (Windows error " + std::to_string(GetLastError()) + ").";
+        else if (code == 4) state->error = "MAT cannot identify a single Windows audio engine on this setup.";
+        else if (code == 3) state->error = "This Windows audio engine or Dolby Access version is not supported for MAT.";
+        else {
+          state->error = "MAT capture stopped (code " + std::to_string(code) + ").";
+          if (state->desktop) {
+            const auto detail = state->desktop->reported_error();
+            if (!detail.empty()) state->error += " " + detail;
+          }
         }
-        return {"MAT capture stopped (code " + std::to_string(code) + ")."};
+        CloseHandle(state->process);
+        state->process = nullptr;
+        state->desktop.reset();
+        if (code == 3) state->encoder_failure = MatEncoderFailure::incompatible;
+        return {state->error, state->encoder_failure};
       }
       return {};
     }

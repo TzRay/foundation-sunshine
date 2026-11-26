@@ -46,6 +46,20 @@ struct Shared {
     playing = false;
     changed.notify_all();
   }
+  // The encoded objects/bed path retains at most four complete carrier cycles.
+  // Caller holds mutex. The next PLAY starts with an empty delivery queue.
+  bool queue_encoded(std::span<const uint8_t> bytes, uint64_t captured, uint64_t now) {
+    if (queue.size() >= 4) {
+      fail_budget("queue_full", captured, now);
+      return false;
+    }
+    auto &cycle = queue.emplace_back();
+    memcpy(cycle.bytes.data(), bytes.data(), cycle.bytes.size());
+    cycle.qpc = captured;
+    queue_peak = (std::max)(queue_peak, queue.size());
+    changed.notify_all();
+    return true;
+  }
   // Four queued cycles, the incoming cycle, and three more during the former
   // 60 ms grace period. The ring reader stores this bounded burst without waiting.
   static constexpr size_t max_lease_cycles = 8;

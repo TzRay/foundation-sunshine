@@ -253,7 +253,6 @@ wmain(int argc, wchar_t **argv) {
             q4::Assembler assembler;sonic_live::PluginBridge bridge;std::map<uint64_t,uint32_t> rates;std::map<uint64_t,int64_t> starts;uint64_t selected=0;
             std::unique_ptr<sonic_live::DesktopPcmCapture> desktop;
             if (!desktopEndpoint.empty()) {
-              native = std::make_unique<NativeSession>(engine, codec, codecBase, vendor, 0xbed0001, epoch, shared, "desktop-objects");
               desktop = std::make_unique<sonic_live::DesktopPcmCapture>(desktopEndpoint, desktopSelection.get());
             }
             for(;;){auto now=GetTickCount64();InterlockedExchange64(&ring->heartbeat,now);if(native)native->heartbeat();
@@ -285,9 +284,11 @@ wmain(int argc, wchar_t **argv) {
                 }
                 if (desktop) {
                   while (auto packet = desktop->next()) {
+                    if (!native) native = std::make_unique<NativeSession>(engine, codec, codecBase, vendor, 0xbed0001, epoch, shared, "desktop-objects");
                     require(native->send(*packet), "Desktop MAT encoder refused audio");
                     if (desktop->input()->using_objects()) SetEvent(objectsActive); else ResetEvent(objectsActive);
                   }
+                  if (native && !desktop->has_source()) native->wait_for_pcm();
                 }
                 {
                   std::lock_guard lock(shared.mutex);
@@ -296,8 +297,8 @@ wmain(int argc, wchar_t **argv) {
                 if(limit&&GetTickCount64()-began>=limit*1000)SetEvent(stop);if(interrupted||WaitForSingleObject(stop,0)==WAIT_OBJECT_0)InterlockedExchange(&ring->stop,1);
                 if(WaitForSingleObject(thread,0)==WAIT_OBJECT_0){if(Read64(&ring->read)!=Read64(&ring->write))continue;
                     require(ring->status==2&&!ring->error&&(interrupted||WaitForSingleObject(stop,0)==WAIT_OBJECT_0),"Unclean plugin capture end");assembler.finish();
-                    if (desktop) {
-                      if (auto *input = desktop->input()) require(native->send(input->finish()), "Desktop MAT encoder refused end");
+                    if (desktop && native) {
+                      require(native->send(desktop->finish()), "Desktop MAT encoder refused end");
                       native->finish();
                       ResetEvent(objectsActive);
                     } else if(native){bridge.finish([&](const receiver::Slot& packet){return native->send(packet);});native->finish();}

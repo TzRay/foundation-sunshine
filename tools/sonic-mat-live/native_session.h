@@ -6,6 +6,7 @@
 #include "../mat-live/publisher.h"
 #include "bridge.h"
 #include "native_queue.h"
+#include "native_output_watchdog.h"
 #include <memory>
 static uintptr_t
 LoadReviewed(HANDLE engine, DWORD pid, const fs::path &path, const std::string &hash, bool reattach) {
@@ -57,6 +58,8 @@ class NativeSession {
   uint64_t domain_, epoch_;
   const char *sourceKind_;
   bool *workerStopped_;
+  sonic_live::NativeOutputWatchdog watchdog_; // Protected by pipe_.mutex.
+  std::atomic_bool closing_ {false};
   bool finished_ = false, reported_ = false;
   void
   report() {
@@ -77,7 +80,11 @@ class NativeSession {
       for (;;) {
         auto status = source.read(frame);
         if (status == spatial_audio::Read::pending) {
-          require(GetTickCount64() - progress < 2000, "Native MAT worker output stalled");
+          if (closing_.load()) return;
+          {
+            std::lock_guard lock(pipe_.mutex);
+            require(!watchdog_.expired(GetTickCount64()), "Native MAT worker output stalled with complete input pending");
+          }
           Sleep(1);
           continue;
         }
@@ -94,6 +101,7 @@ class NativeSession {
         require(qpc > 0, "Native MAT completion clock");
         progress = GetTickCount64();
         std::lock_guard lock(pipe_.mutex);
+        watchdog_.output(source.phase());
         const bool current_source = source.phase() == 2 && (!endpoint_clocked() || Qpc() - qpc < receiver::hz() / 10);
         bool first = !pipe_.ready && current_source;
         pipe_.ready = pipe_.ready || current_source;
@@ -111,18 +119,13 @@ class NativeSession {
           puts(" matVersionVerified=0 atmosMetadataVerified=0");
         }
         if (pipe_.playing && source.phase() != 1 && qpc >= pipe_.play_qpc) {
-          require(pipe_.queue.size() < 4, "Live consumer overflow; no drop/replay");
-          Cycle cycle {};
-          memcpy(cycle.bytes.data(), frame.bytes.data(), frame.bytes.size());
-          cycle.qpc = qpc;
-          pipe_.queue.push_back(std::move(cycle));
+          if (!pipe_.queue_encoded(frame.bytes, qpc, Qpc())) continue;
           queue_peak = std::max(queue_peak, pipe_.queue.size());
           if (progress - last_report >= 5000) {
             printf("NATIVE_DELIVERY cycles=%llu queue=%zu peakQueue=%zu captureAgeMs=%lld\n", pipe_.cycles, pipe_.queue.size(), queue_peak,
               (int64_t(Qpc()) - int64_t(qpc)) * 1000 / receiver::hz());
             last_report = progress;
           }
-          pipe_.changed.notify_all();
         }
         else if (!pipe_.playing) {
           last_report = progress;
@@ -140,6 +143,7 @@ class NativeSession {
   }
   void
   cleanup() {
+    closing_.store(true);
     if (input_ && !finished_) receiver::fail(*input_, receiver::cancelled);
     if (cancel_ && !finished_) SetEvent(cancel_);
     if (consumer_.joinable()) consumer_.join();
@@ -202,7 +206,15 @@ public:
     if (!accepted) fprintf(stderr, "NATIVE_INPUT_REFUSED fault=%ld cancel=%ld done=%ld queued=%lld capacity=32 workerStatus=%ld workerError=%ld\n",
       receiver::get(input_->common.fault), receiver::get(input_->common.cancel), receiver::get(input_->common.producerDone),
       receiver::get(input_->writer.write) - receiver::get(input_->reader.read), receiver::get(output_->header.status), receiver::get(output_->header.error));
+    if (accepted) {
+      std::lock_guard lock(pipe_.mutex);
+      watchdog_.submit(packet.header.kind == 2);
+    }
     return accepted;
+  }
+  void wait_for_pcm() {
+    std::lock_guard lock(pipe_.mutex);
+    watchdog_.wait_for_pcm();
   }
   void
   heartbeat() { receiver::put(input_->writer.heartbeat, receiver::qpc()); }

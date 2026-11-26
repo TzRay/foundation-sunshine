@@ -60,6 +60,7 @@ if (TARGET sunshine_mat_capture)
   install(FILES "${MAT_CAPTURE_BUILD}/sunshine-plugin-mat-capture.exe"
           "${MAT_CAPTURE_BUILD}/sunshine-audio-route.exe"
           "${CMAKE_SOURCE_DIR}/tools/sonic-mat-live/verify-install.ps1"
+          "${CMAKE_SOURCE_DIR}/tools/sonic-mat-live/mat-service.ps1"
           DESTINATION "tools/mat-capture" COMPONENT application)
   configure_file("${CMAKE_SOURCE_DIR}/cmake/packaging/install_mat_capture.cmake.in"
       "${CMAKE_BINARY_DIR}/install_mat_capture.cmake" @ONLY)

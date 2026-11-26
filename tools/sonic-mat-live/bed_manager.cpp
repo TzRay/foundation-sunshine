@@ -240,12 +240,14 @@ namespace {
   }
   void
   protect(const fs::path &directory) {
-    fs::create_directories(directory);
     PSECURITY_DESCRIPTOR descriptor = nullptr;
-    require(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)", SDDL_REVISION_1, &descriptor, nullptr), "Manager directory ACL");
-    const auto ok = SetFileSecurityW(directory.c_str(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor);
+    require(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;AU)", SDDL_REVISION_1, &descriptor, nullptr), "Manager directory ACL");
+    SECURITY_ATTRIBUTES attributes { sizeof(attributes), descriptor, FALSE };
+    const auto made = CreateDirectoryW(directory.c_str(), &attributes);
+    const auto error = GetLastError();
     LocalFree(descriptor);
-    require(ok, "Protect manager directory");
+    require((made || error == ERROR_ALREADY_EXISTS) && fs::is_directory(directory) && spatial_audio::mat_protected_entry(directory),
+      "Manager directory must already be protected or newly created");
   }
   void
   register_task(const fs::path &image, const fs::path &config, const fs::path &directory, const fs::path &worker) {
@@ -360,7 +362,11 @@ RunBedManager(int argc, wchar_t **argv) {
     if (argc == 3 && std::wstring_view(argv[1]) == L"--install-bed") {
       const auto config = fs::canonical(argv[2]);
       const auto host = fs::canonical(config.parent_path().parent_path() / L"Sunshine.exe");
-      require(host.parent_path() == fs::canonical(folder(FOLDERID_ProgramFiles) / L"Sunshine"), "Installed Sunshine config required");
+      const auto image = fs::canonical(native_mat_guard::image(GetCurrentProcess()));
+      require(spatial_audio::mat_installed_image(image) && fs::equivalent(image.parent_path().parent_path().parent_path(), host.parent_path()),
+        "Run the capture installer from the protected Sunshine installation that owns this config");
+      require(spatial_audio::mat_protected_entry(config) && spatial_audio::mat_protected_entry(config.parent_path()) &&
+        spatial_audio::mat_protected_entry(host), "Protected Sunshine host and configuration required");
       HANDLE old = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, managerStop);
       if (old) {
         SetEvent(old);
@@ -379,11 +385,13 @@ RunBedManager(int argc, wchar_t **argv) {
         }
         require(gone, "Old MAT manager has not stopped");
       }
-      const auto image = fs::canonical(native_mat_guard::image(GetCurrentProcess()));
-      const auto packagedWorker = image.parent_path() / capture_worker_name;
-      const auto worker = fs::canonical(fs::exists(packagedWorker) ? packagedWorker : image.parent_path() / L"sunshine-sonic-mat-worker.dll");
+      const auto worker = image.parent_path() / capture_worker_name;
+      require(spatial_audio::mat_protected_entry(worker), "Protected packaged worker required");
       const auto imageHash = native_mat_guard::sha256(image), workerHash = native_mat_guard::sha256(worker);
-      const auto installed = folder(FOLDERID_ProgramFiles) / L"SunshineSonicMatLive" / wide(imageHash);
+      require(wide(workerHash) == capture_worker_sha256, "Packaged worker differs from the capture build");
+      const auto versions = folder(FOLDERID_ProgramFiles) / L"SunshineSonicMatLive";
+      protect(versions);
+      const auto installed = versions / wide(imageHash);
       protect(installed);
       const auto target = installed / L"sunshine-plugin-mat-capture.exe";
       // audiodg retains loaded workers. A publisher update must not give a
@@ -391,8 +399,16 @@ RunBedManager(int argc, wchar_t **argv) {
       const auto targetWorker = installed / (L"sunshine-sonic-mat-worker-" + wide(workerHash) + L"-" + wide(imageHash.substr(0, 16)) + L".dll");
       if (!fs::exists(target)) fs::copy_file(image, target);
       if (!fs::exists(targetWorker)) fs::copy_file(worker, targetWorker);
-      require(native_mat_guard::sha256(target) == imageHash && native_mat_guard::sha256(targetWorker) == workerHash, "Installed capture hashes");
-      directory = folder(FOLDERID_ProgramData) / L"Sunshine" / L"MAT";
+      require(spatial_audio::mat_protected_entry(target) && spatial_audio::mat_protected_entry(targetWorker) &&
+        native_mat_guard::sha256(target) == imageHash && native_mat_guard::sha256(targetWorker) == workerHash, "Installed capture hashes");
+      const auto data = folder(FOLDERID_ProgramData);
+      const auto sunshineData = data / L"Sunshine";
+      // Shared ProgramData allows creating independent entries, but an ordinary
+      // user must not be able to remove or replace our existing child directory.
+      require(spatial_audio::mat_protected_entry(data, true), "Protected ProgramData parent required");
+      fs::create_directory(sunshineData);
+      require(spatial_audio::mat_protected_entry(sunshineData, true), "Protected Sunshine data parent required");
+      directory = sunshineData / L"MAT";
       protect(directory);
       protect(directory / L"logs");
       register_task(target, config, directory, targetWorker);

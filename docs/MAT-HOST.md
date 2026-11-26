@@ -6,7 +6,7 @@ Sunshine 可以串流 Windows 播放端点产生的原生 Dolby MAT。配套的 
 2. 在 Sunshine「音频 → 音频输出」中启用「MAT 音频（实验）」。转发 Windows 原生输出时选择 `mat_source = native`，并将对应播放端点配置为 Dolby Atmos for home theater。采集 48 kHz PCM 声道床时选择 `mat_source = bed`。`audio_sink` 可以是端点名称或 ID，留空时跟随默认输出。
 3. 在客户端选用实时 MAT 后建立串流。已有会话占用音源时，主机返回可重试的 `503`。冷启动使用 12 秒预算，客户端从首次 MAT `DESCRIBE` 开始共等待 15 秒。
 
-升级后可以运行 `tools/mat-capture/verify-install.ps1` 核对两份文件。输出的 `installationMatchesTask` 表示已安装的采集程序与计划任务选择的程序是否一致。如果当前账户能读取运行进程的路径，`runningImageMatchesTask` 还会核对实际进程。
+升级后，管理员可以运行 `tools/mat-capture/verify-install.ps1` 核对本次主机已应用的音源。bed/native 会核对任务动作、工作 DLL 和管理器进程，objects 会核对本次主机启动的采集器。服务停止时可指定 `-Offline -Source bed|native|objects` 核对离线安装。
 
 「空间音频对象」按本次连接的扬声器和「在主机播放」设置选择桌面声卡。自动虚拟扬声器可以选中 Steam，也可以指定实体耳机。桌面静音或只有普通声音时，所选设备的 WASAPI 回环维持 MAT 音轨。出现唯一可用的动态对象流时，这条音轨开始传对象。游戏退出或有多个对象流同时活动时，音轨继续传桌面声音。
 

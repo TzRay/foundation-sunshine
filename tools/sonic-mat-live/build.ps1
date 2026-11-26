@@ -27,8 +27,9 @@ foreach($duration in @('nan','0','11')){
  if($LASTEXITCODE -ne 2){throw "Bed probe accepted invalid duration: $duration"}
 }
 $global:LASTEXITCODE=0
+. "$PSScriptRoot/deployment.ps1"
 # These hashes are the runtime trust manifest, not a test evidence inventory.
-$binaries=@('sunshine-audio-route.exe','sunshine-plugin-mat-capture.exe','sunshine-plugin-object-tap.dll','sunshine-sonic-mat-worker.dll') | ForEach-Object {
+$binaries=(Get-MatRuntimeNames) | ForEach-Object {
  @{name=$_;sha256=(Get-FileHash -LiteralPath "$out/$_").Hash.ToLower()}
 }
 @{scope='Plugin capture build and own-process software tests';nativeCaptureTested=$false;binaries=@($binaries)} | ConvertTo-Json -Depth 4 | Set-Content "$out/build.json" -Encoding utf8

@@ -1,6 +1,6 @@
 # Staging only: never installs into Program Files or launches capture.
 function(verify_runtime runtime)
-    if (NOT EXISTS "${runtime}/verify-install.ps1")
+    if (NOT EXISTS "${runtime}/verify-install.ps1" OR NOT EXISTS "${runtime}/mat-service.ps1")
         message(FATAL_ERROR "Installed MAT version checker missing")
     endif ()
     file(SHA256 "${BUILD}/sunshine-audio-route.exe" route_build)
@@ -36,3 +36,9 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E env "DESTDIR=${stage}/relocated"
     "${CMAKE_COMMAND}" --install "${BUILD}" --config Release --prefix /mat-package
     COMMAND_ERROR_IS_FATAL ANY)
 verify_runtime("${stage}/relocated/mat-package/tools/mat-capture")
+
+# Check the distribution's archive paths independently of the operator's list.
+execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cf "${stage}/runtime.zip" --format=zip tools/mat-capture
+    WORKING_DIRECTORY "${stage}/prefix" COMMAND_ERROR_IS_FATAL ANY)
+file(ARCHIVE_EXTRACT INPUT "${stage}/runtime.zip" DESTINATION "${stage}/archive")
+verify_runtime("${stage}/archive/tools/mat-capture")

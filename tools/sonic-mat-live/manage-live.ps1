@@ -58,7 +58,7 @@ $manifest=Get-Content -Raw -LiteralPath (Join-Path $buildRoot build.json)|Conver
 # Source/test hashes are build provenance, not launch-time dependencies.
 Assert-MatBuildArtifacts $buildRoot $manifest
 $trusted=@{}
-foreach($name in @('sunshine-audio-route.exe','sunshine-plugin-mat-capture.exe','sunshine-plugin-object-tap.dll','sunshine-sonic-mat-worker.dll')){$trusted[$name]=Get-MatTrustedHash $manifest $name}
+foreach($name in (Get-MatRuntimeNames)){$trusted[$name]=Get-MatTrustedHash $manifest $name}
 function Invoke-Preflight([string]$Image){
  $preflightArgs=if($Source -eq 'bed'){@('--source','bed','--preflight',"$EnginePid","$EngineCreated",$Endpoint)}else{@('--preflight',"$EnginePid","$EngineCreated")}
  $result=& $Image @preflightArgs 2>&1
@@ -80,7 +80,7 @@ Initialize-MatDeploymentDirectory $deploymentRoot
 $deployment=Join-Path $deploymentRoot $exeHash
 Initialize-MatDeploymentDirectory $deployment
 $deployed=@{}
-foreach($name in @('sunshine-audio-route.exe','sunshine-plugin-mat-capture.exe','sunshine-plugin-object-tap.dll','sunshine-sonic-mat-worker.dll')){
+foreach($name in (Get-MatRuntimeNames)){
  $from=Join-Path $buildRoot $name;$hash=$trusted[$name]
  $targetName=if($name.EndsWith('.dll')){[IO.Path]::GetFileNameWithoutExtension($name)+'-'+$hash.Substring(0,16)+'.dll'}else{$name}
  $to=Join-Path $deployment $targetName

@@ -4,12 +4,14 @@
 #include "native_queue.h"
 #include "plugin_bridge.h"
 #include <atomic>
+#include <chrono>
 #include <iostream>
 #include <thread>
 static void
-Check(bool b) {
-  if (!b) throw std::runtime_error("Plugin IPC integration assertion");
+CheckAt(bool ok, int line) {
+  if (!ok) throw std::runtime_error("Plugin IPC integration assertion at line " + std::to_string(line));
 }
+#define Check(condition) CheckAt((condition), __LINE__)
 int
 wmain(int argc, wchar_t **argv) {
   try {
@@ -82,7 +84,14 @@ wmain(int argc, wchar_t **argv) {
         if(failed||receiver::get(input->common.fault)||GetTickCount64()>=until)return false;Sleep(1);
     }return true; };
     try {
+      auto nextCapture = std::chrono::steady_clock::now();
       for (unsigned n = 0; n < rounds; ++n) {
+        if (sourceClock) {
+          // Source-driven mode has no worker-side pacing. Feed it one WASAPI
+          // period at a time so this clock test does not measure ring overflow.
+          std::this_thread::sleep_until(nextCapture);
+          nextCapture = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+        }
         pass->sequence = n;
         pass->firstQpc = sourceClock ? captureOrigin + int64_t(n) * receiver::hz() / 100 : receiver::qpc();
         pass->lastQpc = pass->firstQpc;
@@ -122,10 +131,16 @@ wmain(int argc, wchar_t **argv) {
       SetEvent(cancel);
       worker.join();
       reader.join();
+      std::cerr << "FAKE worker result=" << result.load() << " inputFault=" << receiver::get(input->common.fault)
+                << " outputError=" << output->error << " blocks=" << blocks << " reader=" << error << '\n';
       throw;
     }
     worker.join();
     reader.join();
+    if (failed) {
+      std::cerr << error << " worker=" << result.load() << " inputFault=" << receiver::get(input->common.fault)
+                << " outputError=" << output->error << " blocks=" << blocks << " source=" << source << '\n';
+    }
     Check(!failed && result == 0 && source == rounds && blocks == rounds + 50 && bridge.outputOnlyPasses() == (rounds + 36) / 37 && output->header.eofSeen && output->header.fakeCallsVerified == (rounds + 21) * lanes && output->header.sourceSamples == rounds * 480 * lanes && output->header.vendorLoads == 0 && output->header.hostGuardPassed == 0);
     std::cout << "PASS object bridge -> actual IPC FAKE codec worker: lanes=" << lanes << ", sourceRounds=" << rounds << ", sourceClock=" << sourceClock << ", owned type/contentType/PCM/XYZ/gain/timestamp exact; nativeCapture=0\n";
     FreeLibrary(dll);

@@ -61,6 +61,7 @@ set(SUNSHINE_HOST_SOURCES
     src/rtsp.cpp src/rtsp.h src/rtsp_limits.h
     src/session_info.cpp src/session_info.h
     src/system_load.cpp src/system_load.h src/system_load_stub.cpp
+    src/spatial_transport/mat_audio_recovery.cpp src/spatial_transport/mat_audio_recovery.h
     src/stream.cpp src/stream.h
     src/clipboard_bridge.cpp src/clipboard_bridge.h
     src/cursor_channel.cpp src/cursor_channel.h

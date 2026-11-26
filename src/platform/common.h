@@ -894,6 +894,12 @@ namespace platf {
     virtual int
     set_sink(const std::string &sink) = 0;
 
+    // Windows installations with the user-session helper transact across PCM and MAT.
+    // Other backends use the existing in-process role switch and restoration.
+    virtual std::optional<bool> apply_session_sink(const std::string &, const std::string &, bool, bool &) {
+      return std::nullopt;
+    }
+
     /**
      * @brief Restore the previous sink only when this controller still owns the default sink.
      * @param sink Sink to restore.

@@ -16,6 +16,10 @@
 #include <synchapi.h>
 
 // local includes
+#ifdef SUNSHINE_USER_AUDIO_ROUTE
+  #include "src/spatial_audio/mat_desktop_route.h"
+  #include "src/audio_sink_switch.h"
+#endif
 #include "mic_write.h"
 #include "misc.h"
 #include "src/audio_default_wait.h"
@@ -1329,6 +1333,31 @@ namespace platf::audio {
       return std::nullopt;
     }
 
+#ifdef SUNSHINE_USER_AUDIO_ROUTE
+    // Pick one backend for this audio control's whole lifetime, including cleanup.
+    const bool use_route_helper = spatial_audio::MatDesktopRoute::available();
+    std::unique_ptr<spatial_audio::MatDesktopRoute> route;
+    std::string route_sink;
+    std::optional<bool> apply_session_sink(const std::string &host, const std::string &target, bool keep, bool &restore) override {
+      if (!use_route_helper) return std::nullopt;
+      std::lock_guard lock {assigned_sink_mutex};
+      try {
+        audio_sink_switch::apply_user_route(route, route_sink, host, target, keep, [&](const auto &sink, bool enforce) {
+          auto id = set_format(sink);
+          if (!id) throw std::runtime_error("Cannot set the selected audio endpoint format");
+          auto next = std::make_unique<spatial_audio::MatDesktopRoute>();
+          next->acquire(to_utf8(*id), std::chrono::steady_clock::now() + std::chrono::seconds(5), {}, enforce);
+          return next;
+        });
+        restore = bool(route);
+        return true;
+      } catch (const std::exception &e) {
+        BOOST_LOG(error) << "Windows user audio route: " << e.what();
+        return false;
+      }
+    }
+#endif
+
     int
     set_sink(const std::string &sink) override {
       std::lock_guard lock { assigned_sink_mutex };
@@ -1340,6 +1369,13 @@ namespace platf::audio {
     restore_sink_if_assigned(const std::string &sink) override {
       std::lock_guard lock { assigned_sink_mutex };
 
+#ifdef SUNSHINE_USER_AUDIO_ROUTE
+      if (use_route_helper) {
+        route.reset();
+        route_sink.clear();
+        return true;
+      }
+#endif
       if (assigned_sink.empty()) {
         BOOST_LOG(debug) << "Audio sink was not assigned by Sunshine; skipping restoration";
         return true;

@@ -607,8 +607,11 @@ namespace audio {
       return ref->sink.host;
     };
 
-    auto apply_host_audio_sink = [&](bool play_on_host) -> bool {
+    auto apply_host_audio_sink = [&](bool play_on_host, bool policy_change_only = false) -> bool {
       std::lock_guard lock { ref->sink_mutex };
+      if (const auto applied = control->apply_session_sink(ref->sink.host, target_sink_for(play_on_host),
+            config::audio.keep_sink_default, ref->restore_sink)) return *applied;
+      if (policy_change_only) return true; // The in-process backend reads the current policy on device change.
       return audio_sink_switch::apply_target_sink(
         *control,
         ref->sink.host,
@@ -618,6 +621,7 @@ namespace audio {
     };
 
     bool applied_host_audio = host_audio();
+    bool applied_keep_default = config::audio.keep_sink_default;
     if (!ref->sink_flag->exchange(true, std::memory_order_acquire)) {
       if (!apply_host_audio_sink(applied_host_audio)) {
         return;
@@ -694,6 +698,10 @@ namespace audio {
 
     while (!shutdown_event->peek()) {
       const bool desired_host_audio = host_audio();
+      if (config::audio.keep_sink_default != applied_keep_default) {
+        applied_keep_default = config::audio.keep_sink_default;
+        if (desired_host_audio == applied_host_audio && !apply_host_audio_sink(desired_host_audio, true)) return;
+      }
       if (desired_host_audio != applied_host_audio) {
         if (target_sink_for(desired_host_audio) != target_sink_for(applied_host_audio)) {
           mic.reset();

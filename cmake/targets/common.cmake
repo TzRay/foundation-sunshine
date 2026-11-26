@@ -25,6 +25,7 @@ target_link_libraries(sunshine PRIVATE sunshine_log_templates)
 include(${CMAKE_MODULE_PATH}/dependencies/mat_capture.cmake)
 if (TARGET sunshine_mat_capture)
     add_dependencies(sunshine sunshine_mat_capture)
+    set_property(SOURCE src/platform/windows/audio.cpp APPEND PROPERTY COMPILE_DEFINITIONS SUNSHINE_USER_AUDIO_ROUTE)
 endif ()
 # Host sources are compiled once and shared by `sunshine` and `test_sunshine` (Windows builds with tests). Before,
 # the aggregate test executable compiled the same ~250 files a second time, with a different command line.

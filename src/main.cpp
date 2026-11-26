@@ -790,11 +790,13 @@ main(int argc, char *argv[]) {
   // so they stay behind it.
 #ifdef _WIN32
   spatial_audio::MatConfigPublication mat_applied_config;
-  try {
-    spatial_audio::MatDesktopRoute::recover_abandoned();
-  } catch (const std::exception &e) {
-    BOOST_LOG(warning) << "Restore desktop audio route: " << e.what();
-  }
+  std::jthread recover_audio_route([] {
+    try {
+      spatial_audio::MatDesktopRoute::recover_abandoned();
+    } catch (const std::exception &e) {
+      BOOST_LOG(warning) << "Restore desktop audio route: " << e.what();
+    }
+  });
   try {
     mat_applied_config.publish(file_handler::path_from_utf8(config::sunshine.config_file), GetCurrentProcessId(),
       native_mat_guard::created(GetCurrentProcess()), {config::audio.mat_live && config::audio.stream, config::audio.mat_source, config::audio.sink});

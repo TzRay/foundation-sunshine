@@ -10,8 +10,13 @@
 #include <system_error>
 
 namespace audio_route {
+  enum class OwnerStatus { live, ended, denied };
+  inline constexpr DWORD owner_denied_exit = 23;
+
   class BedRouteJournal {
+  public:
     static constexpr wchar_t key[] = L"Software\\Sunshine\\AudioRoute";
+  private:
     HANDLE lock_ = INVALID_HANDLE_VALUE;
 
     static void check(LSTATUS error, const char *action) {
@@ -27,19 +32,30 @@ namespace audio_route {
       static std::atomic<uint64_t> sequence {0};
       return {GetCurrentProcessId(), creation(GetCurrentProcess()), ++sequence};
     }
-    static bool owner_ended(RouteOwner owner) {
-      HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, owner.pid);
-      if (!process) return GetLastError() == ERROR_INVALID_PARAMETER;
-      bool ended = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
-      try {
-        if (!ended) ended = creation(process) != owner.created;
-      } catch (...) { CloseHandle(process); throw; }
+    static OwnerStatus status(RouteOwner owner) {
+      HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, owner.pid);
+      if (!process) {
+        const auto error = GetLastError();
+        if (error == ERROR_INVALID_PARAMETER) return OwnerStatus::ended;
+        if (error == ERROR_ACCESS_DENIED) return OwnerStatus::denied;
+        check(error, "Query audio route owner");
+      }
+      FILETIME created {}, exited {}, kernel {}, user {};
+      DWORD exit_code = 0;
+      const auto ok = GetProcessTimes(process, &created, &exited, &kernel, &user) && GetExitCodeProcess(process, &exit_code);
+      const auto error = GetLastError();
       CloseHandle(process);
-      return ended;
+      if (!ok && error == ERROR_ACCESS_DENIED) return OwnerStatus::denied;
+      if (!ok) check(error, "Read audio route owner identity");
+      const uint64_t stamp = (uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+      return stamp != owner.created || exit_code != STILL_ACTIVE ? OwnerStatus::ended : OwnerStatus::live;
     }
     static bool exists() {
       DWORD size = 0;
-      return RegGetValueW(HKEY_CURRENT_USER, key, L"Lease", RRF_RT_REG_SZ, nullptr, nullptr, &size) == ERROR_SUCCESS;
+      auto status = RegGetValueW(HKEY_CURRENT_USER, key, L"Lease", RRF_RT_REG_SZ, nullptr, nullptr, &size);
+      if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return false;
+      check(status, "Find user audio route lease");
+      return true;
     }
     BedRouteJournal() {
       PWSTR path = nullptr;
@@ -61,32 +77,56 @@ namespace audio_route {
     BedRouteJournal(const BedRouteJournal &) = delete;
     ~BedRouteJournal() { CloseHandle(lock_); }
 
-    BedRouteState load() const {
+    static BedRouteState read(HKEY hive, const wchar_t *path) {
+      // The parent reads a snapshot without holding the user's lock. A handoff
+      // may grow or delete the value before the second registry call.
       DWORD bytes = 0;
-      auto status = RegGetValueW(HKEY_CURRENT_USER, key, L"Lease", RRF_RT_REG_SZ, nullptr, nullptr, &bytes);
-      if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return {};
-      check(status, "Read audio route lease size");
-      std::wstring data(bytes / sizeof(wchar_t), L'\0');
-      check(RegGetValueW(HKEY_CURRENT_USER, key, L"Lease", RRF_RT_REG_SZ, nullptr, data.data(), &bytes), "Read audio route lease");
+      std::wstring data;
+      for (;;) {
+        const auto status = RegGetValueW(hive, path, L"Lease", RRF_RT_REG_SZ, nullptr,
+          data.empty() ? nullptr : data.data(), &bytes);
+        if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return {};
+        if (status != ERROR_MORE_DATA) {
+          check(status, "Read audio route lease");
+          if (!data.empty()) return decode(data.c_str());
+        }
+        if (!bytes) throw std::runtime_error("Empty audio route lease");
+        data.resize(bytes / sizeof(wchar_t));
+      }
+    }
+    static BedRouteState decode(const std::wstring &data) {
       std::wistringstream input(data);
+      const bool version2 = data.starts_with(L"v2 ");
+      if (version2) input.ignore(3);
       BedRouteState record;
       input >> record.owner.pid >> record.owner.created >> record.owner.lease >> std::quoted(record.endpoint);
       for (auto &id : record.original) input >> std::quoted(id);
       for (auto &id : record.transitioning_from) input >> std::quoted(id);
-      if (!input || !record.owner.pid || record.endpoint.empty()) throw std::runtime_error("Invalid audio route lease");
+      if (version2) {
+        input >> record.pending.pid >> record.pending.created >> record.pending.lease >> std::quoted(record.target);
+        for (auto &id : record.before) input >> std::quoted(id);
+      }
+      if (!input || (!record.owner.pid && !record.pending.pid) || (record.owner.pid && record.endpoint.empty()) ||
+          (record.pending.pid && record.target.empty())) throw std::runtime_error("Invalid audio route lease");
       return record;
     }
+    static std::wstring encode(const BedRouteState &record) {
+      std::wostringstream out;
+      out << L"v2 " << record.owner.pid << L' ' << record.owner.created << L' ' << record.owner.lease << L' ' << std::quoted(record.endpoint);
+      for (const auto &id : record.original) out << L' ' << std::quoted(id);
+      for (const auto &id : record.transitioning_from) out << L' ' << std::quoted(id);
+      out << L' ' << record.pending.pid << L' ' << record.pending.created << L' ' << record.pending.lease << L' ' << std::quoted(record.target);
+      for (const auto &id : record.before) out << L' ' << std::quoted(id);
+      return out.str();
+    }
+    BedRouteState load() const { return read(HKEY_CURRENT_USER, key); }
     void save(const BedRouteState &record) const {
-      if (!record.owner.pid) {
+      if (!record.owner.pid && !record.pending.pid) {
         auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, L"Lease");
         if (result != ERROR_FILE_NOT_FOUND) check(result, "Release audio route lease");
         return;
       }
-      std::wostringstream out;
-      out << record.owner.pid << L' ' << record.owner.created << L' ' << record.owner.lease << L' ' << std::quoted(record.endpoint);
-      for (const auto &id : record.original) out << L' ' << std::quoted(id);
-      for (const auto &id : record.transitioning_from) out << L' ' << std::quoted(id);
-      auto data = out.str();
+      const auto data = encode(record);
       check(RegSetKeyValueW(HKEY_CURRENT_USER, key, L"Lease", REG_SZ, data.c_str(),
         static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t))), "Save audio route lease");
     }

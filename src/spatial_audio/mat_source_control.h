@@ -1,5 +1,6 @@
 #pragma once
 #ifdef _WIN32
+#include "../config.h"
 #include "mat_capture_process.h"
 #include "mat_desktop_route.h"
 #include "mat_manager_control.h"
@@ -58,7 +59,7 @@ namespace spatial_audio {
       }
       if (target_.switch_default && !route_) {
         auto selected = std::make_unique<MatDesktopRoute>();
-        selected->acquire(target_.endpoint, deadline, cancelled);
+        selected->acquire(target_.endpoint, deadline, cancelled, config::audio.keep_sink_default);
         route_ = std::move(selected);
       }
     }

@@ -370,7 +370,7 @@ namespace spatial_audio {
       catch (const std::exception &e) {
         error_ = e.what();
         observe(read_timing_, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
-        if (!cancelled_()) mat_live_status.failed(error_, stage);
+        if (!cancelled_()) mat_live_status.failed(error_, stage, MatLiveStatus::PipePosition { native_.epoch, next_ });
         report(true);
         state_ = State::fault;
         close();

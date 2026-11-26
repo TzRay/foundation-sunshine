@@ -193,12 +193,13 @@ StatusIdentityAndFirstError() {
   CheckPipe(status.identify_source(12, 100, 34, 200, "native", "endpoint-a", first.lease_generation),
     "Authenticated source endpoint");
   status.started();
-  status.failed("First pipe fault", "pipe_payload");
+  status.failed("First pipe fault", "pipe_payload", spatial_audio::MatLiveStatus::PipePosition { 17, 8 });
   status.failed("Secondary session exit", "pacing");
   status.record_timing("pipe_read", 250, 62000, 2, 1);
   const auto failed = status.snapshot();
   CheckPipe(failed.first_error == "First pipe fault" && failed.first_error_stage == "pipe_payload" &&
       failed.first_error_time_ms && failed.error_count == 2 && failed.last_error == "Secondary session exit" &&
+      failed.first_error_pipe && failed.first_error_pipe->source_epoch == 17 && failed.first_error_pipe->completed_cycles == 8 &&
       failed.endpoint == "endpoint-a" && std::string(failed.state()) == "streaming" &&
       failed.timings.at("pipe_read").samples == 250 && failed.timings.at("pipe_read").over_60ms == 1,
     "Secondary failure or observer hid the first cause/current source");

@@ -136,7 +136,8 @@ class NativeSession {
     catch (const std::exception &e) {
       printf("NATIVE_OUTPUT_FAILED %s inputFault=%ld outputError=%ld\n", e.what(), input_ ? receiver::get(input_->common.fault) : 0,
         output_ ? receiver::get(output_->error) : 0);
-      Broken(pipe_, e.what());
+      const auto cause = std::string("Native MAT encoder output: ") + e.what();
+      Broken(pipe_, cause.c_str());
       if (input_) receiver::fail(*input_, receiver::codec);
       if (cancel_) SetEvent(cancel_);
     }

@@ -20,9 +20,23 @@ function Assert-MatDeploymentEntry([string]$Path) {
 '@
 Add-Content -LiteralPath "$kit/release-files.ps1" -Value @'
 function Assert-MatProtectedPath([string]$Path) { Assert-MatDeploymentEntry $Path }
+$moveUnitBody = ${function:Move-MatUnit}
+function Move-MatUnit([string]$From,[string]$To) {
+    if ($fixture.failAfterWrapper -and $From.EndsWith('staged\assets\web')) {
+        $fixture.failAfterWrapper=$false
+        $fixture.sawNewWrapper = [IO.File]::ReadAllText((Join-Path $install $MatWrapper)) -eq 'service B'
+        throw 'simulated switch failure after wrapper replacement'
+    }
+    & $moveUnitBody $From $To
+}
 '@
 Add-Content -LiteralPath "$kit/mat-service.ps1" -Value @'
+function Get-MatServiceTarget([string]$InstallRoot) { Assert-MatDeploymentEntry $InstallRoot; return @{ProcessId=1234} }
 function Get-MatServiceRunning { return $fixture.running }
+function Get-MatWrapperProcesses([string]$InstallRoot) {
+    if ($fixture.wrapperDrain -gt 0) { $fixture.wrapperDrain--; return @{Id=1234} }
+    if ($fixture.running) { return [pscustomobject]@{Id=1234;StartTime=[DateTime]::FromFileTimeUtc($fixture.epoch-1)} }
+}
 function Get-MatHostIdentity([string]$InstallRoot) {
     if ($fixture.running) { return [pscustomobject]@{Id=98765; Created=$fixture.epoch} }
 }
@@ -32,7 +46,7 @@ function Start-MatHost {
     $text = '{0} "{1}" "{2}"' -f [int]$settings.Enabled,$settings.Source,$settings.Sink.Replace('\','\\').Replace('"','\"')
     [IO.File]::WriteAllText("$testConfig.mat-98765-$($fixture.epoch)",$text+[char]10)
 }
-function Stop-MatHost([string]$InstallRoot) { $fixture.running=$false; $fixture.stops++ }
+function Stop-MatHost([string]$InstallRoot) { $fixture.running=$false; $fixture.stops++; Wait-MatHostExit $InstallRoot }
 function Wait-MatManager($Applied,[string]$State,[string]$StateFile) {
     if (!$fixture.running -or $Applied.Created -ne $fixture.epoch) { throw 'Stale test host' }
     return @{state=$State}
@@ -40,7 +54,10 @@ function Wait-MatManager($Applied,[string]$State,[string]$StateFile) {
 '@
 Add-Content -LiteralPath "$kit/release-install.ps1" -Value @'
 function Get-MatPcmTask { return $null }
-function Install-MatPcmTask { $fixture.registered++ }
+function Install-MatPcmTask([string]$Install,[string]$Config,[string]$Output,[bool]$Start) {
+    $fixture.registered++
+    $fixture.registrationStarted = $Start
+}
 function Suspend-MatPcmTask {}
 '@
 function Stop-Service { throw 'Fixture attempted a real service operation' }
@@ -58,6 +75,7 @@ function Make-Package([string]$Version,[string]$WebVersion) {
     $runtime = [IO.Directory]::CreateDirectory("$p/tools/mat-capture").FullName
     [void][IO.Directory]::CreateDirectory("$p/assets/web/assets")
     [IO.File]::WriteAllText("$p/sunshine.exe","host $WebVersion")
+    [IO.File]::WriteAllText("$p/tools/sunshinesvc.exe","service $WebVersion")
     [IO.File]::WriteAllText("$p/assets/web/index.html","homepage $WebVersion")
     foreach ($ext in 'css','js') { [IO.File]::WriteAllText("$p/assets/web/assets/app-$WebVersion.$ext",'asset') }
     foreach ($name in Get-MatRuntimeNames) {
@@ -107,10 +125,15 @@ foreach ($hostPackage in $false,$true) {
             if ($hostPackage) { $argsHere.HostPackage="$root/$version" }
             $epoch=$fixture.epoch
             $r = & "$kit/install-bed.ps1" @argsHere
+            if ($fixture.registrationStarted -ne $running) { throw 'Offline registration unexpectedly started a manager' }
             $offline=!($running -or $verify)
             if ($fixture.running -ne $running -or $r.components.offline -ne $offline -or
                 (!$offline -and $r.host.Created -le $epoch) -or ($offline -and $fixture.epoch -ne $epoch) -or
                 $r.components.source -ne 'bed') { throw 'Incorrect verification or post-install service state' }
+            if ($hostPackage -and !$offline -and
+                ($r.serviceWrapper.Id -ne 1234 -or $r.host.Id -ne 98765 -or $r.serviceWrapper.Created -eq $r.host.Created)) {
+                throw 'Wrapper and worker lifetimes were not verified independently'
+            }
             $target = Read-MatRelease "$root/$version.json"
             Assert-MatRelease $install $target
             if ($hostPackage -and (Test-Path -LiteralPath "$install/assets/web/assets/app-A.js")) { throw 'Stale Web resource after upgrade' }
@@ -128,7 +151,7 @@ $install = Make-Install 'rejections'
 $testConfig = Join-Path $install 'config/sunshine.conf'
 $fixture.running=$false
 $argsHere=@{InstallRoot=$install; Build="$root/B/tools/mat-capture"; HostPackage="$root/B"; ApprovedManifest="$root/B.json"; PreviousManifest="$root/A.json"; Source='objects'}
-foreach ($relative in 'tools/mat-capture/sunshine-audio-route.exe','assets/web/assets/app-B.css') {
+foreach ($relative in 'tools/sunshinesvc.exe','tools/mat-capture/sunshine-audio-route.exe','assets/web/assets/app-B.css') {
     $path = Join-Path "$root/B" $relative
     $saved = [IO.File]::ReadAllBytes($path)
     [IO.File]::Delete($path)
@@ -145,9 +168,51 @@ Require-Failure { & "$kit/install-bed.ps1" @argsHere -VerifyRunning } 'post-swit
 Assert-MatRelease $install $a
 if ($fixture.running -or $fixture.registered -ne $count -or
     [Convert]::ToBase64String([IO.File]::ReadAllBytes($testConfig)) -ne [Convert]::ToBase64String($before)) { throw 'Failed transaction damaged original state' }
-# Leave two units switched, as if the third rename failed, then restore the exact baseline.
+# SCM can report stopped before the wrapper exits. Failure after installing
+# the new wrapper must restore both separate executables and the old tree.
+$fixture.wrapperDrain=2
+$fixture.failAfterWrapper=$true
+Require-Failure { & "$kit/install-bed.ps1" @argsHere } 'failure after wrapper swap'
+if (!$fixture.sawNewWrapper -or $fixture.wrapperDrain -ne 0) { throw 'Wrapper was not drained and replaced' }
+Assert-MatRelease $install $a -FullHost
+
+# Historical component-only approvals and journals do not own the service
+# executable. They must neither require it in a runtime package nor withdraw it.
+foreach ($v in 'A','B','C') {
+    $doc = Get-Content "$root/$v.json" -Raw -Encoding utf8 | ConvertFrom-Json
+    $doc.files = @($doc.files | Where-Object path -ne $MatWrapper)
+    $doc | ConvertTo-Json -Depth 4 | Set-Content "$root/$v-legacy.json" -Encoding utf8
+}
+Require-Failure { Read-MatRelease "$root/B-legacy.json" -FullHost } 'full host manifest omits wrapper'
+$legacy=$argsHere.Clone()
+$legacy.PreviousManifest="$root/A-legacy.json"
+Require-Failure { & "$kit/install-bed.ps1" @legacy } 'installed service binary lacks baseline approval'
+$legacy.Remove('HostPackage')
+$legacy.ApprovedManifest="$root/C-legacy.json"
+$legacy.Build="$root/C/tools/mat-capture"
+$componentResult = & "$kit/install-bed.ps1" @legacy
+if ([IO.File]::ReadAllText((Join-Path $install $MatWrapper)) -ne 'service A' -or
+    (Test-Path (Join-Path $componentResult.backup "previous/$MatWrapper"))) { throw 'Component package replaced wrapper' }
+$journalFile=Join-Path $componentResult.backup 'journal.json'
+$oldJournal=Get-Content $journalFile -Raw -Encoding utf8 | ConvertFrom-Json
+$oldJournal.PSObject.Properties.Remove('fullHost')
+$oldJournal | ConvertTo-Json | Set-Content $journalFile -Encoding utf8
+& "$kit/restore-mat-release.ps1" -Transaction $componentResult.backup -InstallRoot $install | Out-Null
+Assert-MatRelease $install $a -FullHost
+# A baseline that genuinely lacked a wrapper can be restored to that exact state.
+$path=Join-Path $install $MatWrapper
+[IO.File]::Delete($path)
+$oldArgs=$argsHere.Clone(); $oldArgs.PreviousManifest="$root/A-legacy.json"
+$fromOld = & "$kit/install-bed.ps1" @oldArgs
+& "$kit/restore-mat-release.ps1" -Transaction $fromOld.backup -InstallRoot $install | Out-Null
+if (Test-Path $path) { throw 'Rollback left the newly introduced wrapper installed' }
+[IO.File]::Copy((Join-Path "$root/A" $MatWrapper),$path)
+Require-Failure { Assert-MatMaintenanceLocation $install "$install/tools/mat-capture" } 'self-replacing task entry'
+Assert-MatMaintenanceLocation $install $kit
+
+# Leave all executables switched, as if the Web rename failed, then restore the exact baseline.
 Stage-MatRelease "$root/partial" $install $argsHere.Build $argsHere.HostPackage $b
-foreach ($unit in 'sunshine.exe','tools/mat-capture') {
+foreach ($unit in 'sunshine.exe',$MatWrapper,'tools/mat-capture') {
     Move-MatUnit (Join-Path $install $unit) (Join-Path "$root/partial-old" $unit)
     Move-MatUnit (Join-Path "$root/partial" $unit) (Join-Path $install $unit)
 }
@@ -167,6 +232,23 @@ foreach ($state in 'ready','error') {
     }
 }
 Write-Host 'PASS isolated deployment matrix, upgrade/repeat/rollback, partial switch, config bytes and host generation'
+& "$PSScriptRoot/deployment_review_test.ps1"
+
+# Exercise the SCM-to-image binding, including a different installation and a
+# same-name helper that is not the service PID. All process/SCM reads are fake.
+& {
+    . "$src/mat-service.ps1"
+    $wrapper = Join-Path $install 'tools/sunshinesvc.exe'
+    $mockPath = '"'+$wrapper+'"'
+    function Get-CimInstance { return @{PathName=$mockPath;ProcessId=91} }
+    function Get-Process {
+        param($Name)
+        foreach ($id in 90,91) { [pscustomobject]@{Id=$id;Path=$wrapper;StartTime=[DateTime]::UtcNow} }
+    }
+    if ((Get-MatRunningWrapperIdentity $install).Id -ne 91) { throw 'A same-name process was mistaken for the service' }
+    $mockPath = Join-Path $root 'another-install/tools/sunshinesvc.exe'
+    Require-Failure { Get-MatServiceTarget $install } 'service points to another installation'
+}
 
 # The production objects checker inspects a benign standalone child with an
 # owner PID/FILETIME. The task getter above throws if this path queries SCM.
@@ -186,6 +268,17 @@ $exe = Join-Path $component 'sunshine-plugin-mat-capture.exe'
 $compiler = Join-Path ([Environment]::GetFolderPath('Windows')) 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 & $compiler /nologo /target:exe "/out:$exe" $code
 if ($LASTEXITCODE) { throw 'Inert process fixture compilation failed' }
+$reader = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+$readerId = $reader.Id
+Require-Failure { Wait-MatPipeVerifier $reader 0 { throw 'fixture stop failed' } fixture } 'pipe verifier source stop failure'
+if (Get-Process -Id $readerId -ErrorAction SilentlyContinue) { throw 'Owned pipe verifier process was left running' }
+foreach ($name in 'sunshine-plugin-object-tap','sunshine-sonic-mat-worker') {
+    $sample = Join-Path $component ($name+'.tmp')
+    [IO.File]::WriteAllText($sample,$name)
+    $prefix = (Get-FileHash -LiteralPath $sample).Hash.Substring(0,16)
+    [IO.File]::Move($sample,(Join-Path $component ($name+'-'+$prefix+'.dll')))
+}
+[IO.File]::WriteAllText((Join-Path $component 'sunshine-audio-route.exe'),'inert route')
 $child = Start-Process -FilePath $exe -ArgumentList "--automatic $PID $($testOwner.Created) fixture" -WindowStyle Hidden -PassThru
 try {
     $result = & "$component/verify-install.ps1" -InstallRoot $objectRoot -Source objects
@@ -195,6 +288,17 @@ try {
 } finally {
     if (!$child.HasExited) { $child.Kill(); [void]$child.WaitForExit(5000) }
     $child.Dispose()
+}
+
+& {
+    function Get-CimInstance { return $null }
+    function Get-Process([string]$Name) {
+        if ($Name -ne 'audiodg') { throw "Unexpected idle-verifier process lookup: $Name" }
+    }
+    $idle = & "$component/verify-install.ps1" -InstallRoot $objectRoot -Source objects
+    if ($idle.publisherState -ne 'pending-audio-engine' -or $idle.publisherPid -or $idle.components.Count -ne 4) {
+        throw 'Idle objects verification must report deferred publisher identification'
+    }
 }
 
 # The live verifier must restore config bytes and service state even if a

@@ -826,6 +826,7 @@ namespace config {
 
     auto pos = std::begin(file_content);
     auto end = std::end(file_content);
+    if (file_content.starts_with("\xEF\xBB\xBF")) pos += 3;
 
     while (pos < end) {
       // auto newline = std::find_if(pos, end, [](auto ch) { return ch == '\n' || ch == '\r'; });

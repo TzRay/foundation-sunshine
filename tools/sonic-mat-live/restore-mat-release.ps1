@@ -7,8 +7,9 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/release-files.ps1"
 . "$PSScriptRoot/mat-service.ps1"
 . "$PSScriptRoot/release-install.ps1"
-$install = (Resolve-Path -LiteralPath $InstallRoot).ProviderPath
-$out = (Resolve-Path -LiteralPath $Transaction).ProviderPath
+$install = Resolve-MatPath $InstallRoot
+Assert-MatMaintenanceLocation $install $PSScriptRoot
+$out = Resolve-MatPath $Transaction
 Assert-MatProtectedPath $out
 $history = Join-Path $install '.mat-releases'
 $lockFile = Join-Path $history 'installation.lock'
@@ -20,10 +21,12 @@ try {
         Assert-MatProtectedPath $pending
         if ([IO.File]::ReadAllText($pending) -ne $out) { throw 'Another installation needs recovery first' }
     } else {
+        $journal = Get-Content -LiteralPath (Join-Path $out 'journal.json') -Raw | ConvertFrom-Json
+        $fullHost = [bool]$journal.fullHost
         $approved = Read-MatRelease (Join-Path $out 'approved.json') -Baseline
-        Assert-MatRelease $install $approved
+        Assert-MatRelease $install $approved -FullHost:$fullHost
         $previous = Read-MatRelease (Join-Path $out 'previous.json') -Baseline
-        Assert-MatRestoreSource $install (Join-Path $out 'previous') $previous
+        Assert-MatRestoreSource $install (Join-Path $out 'previous') $previous -FullHost:$fullHost
         $marker = Join-Path $out 'rollback.tmp'
         [IO.File]::WriteAllText($marker,$out)
         [IO.File]::Move($marker,$pending)

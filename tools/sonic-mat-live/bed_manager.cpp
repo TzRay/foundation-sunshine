@@ -257,7 +257,7 @@ namespace {
       "Manager directory must already be protected or newly created");
   }
   void
-  register_task(const fs::path &image, const fs::path &config, const fs::path &directory, const fs::path &worker) {
+  register_task(const fs::path &image, const fs::path &config, const fs::path &directory, const fs::path &worker, bool start) {
     Ptr<ITaskService> service;
     check(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&service)), "Task Scheduler");
     check(service->Connect(_variant_t(), _variant_t(), _variant_t(), _variant_t()), "Task Scheduler connect");
@@ -309,8 +309,10 @@ namespace {
     check(exec->put_Arguments(_bstr_t(arguments.c_str())), "Task arguments");
     Ptr<IRegisteredTask> registered;
     check(root->RegisterTaskDefinition(_bstr_t(taskName), task.Get(), TASK_CREATE_OR_UPDATE, _variant_t(userSid.c_str()), _variant_t(), TASK_LOGON_INTERACTIVE_TOKEN, _variant_t(), &registered), "Register MAT task");
-    Ptr<IRunningTask> running;
-    check(registered->Run(_variant_t(), &running), "Start MAT task");
+    if (start) {
+      Ptr<IRunningTask> running;
+      check(registered->Run(_variant_t(), &running), "Start MAT task");
+    }
   }
 }  // namespace
 
@@ -369,7 +371,7 @@ RunBedManager(int argc, wchar_t **argv) {
     struct Apartment {
       ~Apartment() { CoUninitialize(); }
     } apartment;
-    if (argc == 3 && std::wstring_view(argv[1]) == L"--install-bed") {
+    if ((argc == 3 || (argc == 4 && std::wstring_view(argv[3]) == L"--register-only")) && std::wstring_view(argv[1]) == L"--install-bed") {
       const auto config = fs::canonical(argv[2]);
       const auto host = fs::canonical(config.parent_path().parent_path() / L"Sunshine.exe");
       const auto image = fs::canonical(native_mat_guard::image(GetCurrentProcess()));
@@ -421,7 +423,7 @@ RunBedManager(int argc, wchar_t **argv) {
       directory = sunshineData / L"MAT";
       protect(directory);
       protect(directory / L"logs");
-      register_task(target, config, directory, targetWorker);
+      register_task(target, config, directory, targetWorker, argc == 3);
       printf("INSTALLED source=bed task=Sunshine-MAT-PCM image=%ls worker=%ls\n", target.c_str(), targetWorker.c_str());
       return 0;
     }

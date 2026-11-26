@@ -1,9 +1,11 @@
 function Get-MatPcmTask {
     Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq 'Sunshine MAT PCM'
 }
-function Install-MatPcmTask([string]$Install,[string]$Config,[string]$Output) {
+function Install-MatPcmTask([string]$Install,[string]$Config,[string]$Output,[bool]$Start) {
     $capture = Join-Path $Install 'tools/mat-capture/sunshine-plugin-mat-capture.exe'
-    & $capture --install-bed $Config --log (Join-Path $Output 'capture-install.log') | Out-Host
+    $options = @()
+    if (!$Start) { $options += '--register-only' }
+    & $capture --install-bed $Config @options --log (Join-Path $Output 'capture-install.log') | Out-Host
     if ($LASTEXITCODE) { throw "MAT manager installation failed ($LASTEXITCODE)" }
 }
 function Assert-MatSavedTask($Task,[string]$Install,$Release) {
@@ -49,6 +51,16 @@ function Suspend-MatPcmTask {
         Start-Sleep -Milliseconds 200
     } while ($true)
 }
+function Assert-MatTaskSession($Task) {
+    if (!$Task) { return }
+    $image = @($Task.Actions)[0].Execute.Trim('"')
+    $manager = @(Get-CimInstance Win32_Process -Filter "Name='sunshine-plugin-mat-capture.exe'" |
+        Where-Object { $_.ExecutablePath -eq $image -and $_.CommandLine -match '(?:^|\s)--supervise-bed\s' })
+    if (($Task.State -eq 'Running' -and !$manager.Count) -or
+        @($manager | Where-Object SessionId -ne ([Diagnostics.Process]::GetCurrentProcess().SessionId)).Count) {
+        throw 'The MAT manager must be drained from its signed-in Windows session before maintenance'
+    }
+}
 function Get-MatInstallSettings([string]$Config,[string]$Install,[bool]$Running,[string]$Source,[string]$AudioSink) {
     $disk = Get-MatDiskSettings $Config
     $active = if ($Running) { Wait-MatPublication $Config $Install } else { $disk }
@@ -65,11 +77,12 @@ function Get-MatInstallSettings([string]$Config,[string]$Install,[bool]$Running,
         $changes.mat_source = $mode
     }
     $sink = if ($AudioSink) { $AudioSink } else { $active.Sink }
+    if ($sink -match '[\r\n#]' -and $disk.Sink -cne $sink) { throw 'The selected audio_sink cannot be represented in the saved configuration' }
     if ($disk.Sink -cne $sink) { $changes.audio_sink = $sink }
     if ($enabled -and !$disk.Audio) { throw 'stream_audio is disabled in the saved host configuration' }
     return [pscustomobject]@{ Source=$mode; Enabled=$enabled; Sink=$sink; Changes=$changes }
 }
-function Confirm-MatInstallation([string]$Install,$Settings,[bool]$WasRunning,[bool]$VerifyRunning) {
+function Confirm-MatInstallation([string]$Install,$Settings,[bool]$WasRunning,[bool]$VerifyRunning,[switch]$FullHost,$Release) {
     $config = Join-Path $Install 'config/sunshine.conf'
     $verify = Join-Path $Install 'tools/mat-capture/verify-install.ps1'
     $disk = Get-MatDiskSettings $config
@@ -77,7 +90,7 @@ function Confirm-MatInstallation([string]$Install,$Settings,[bool]$WasRunning,[b
         throw 'Installed MAT configuration differs from the requested settings'
     }
     if (!$WasRunning -and !$VerifyRunning) {
-        $identity = & $verify -InstallRoot $Install -Source $Settings.Source -Offline
+        $identity = & $verify -InstallRoot $Install -Source $Settings.Source -ExpectedFiles $Release.Files -Offline
         return [pscustomobject]@{result='installed-pending-first-start'; components=$identity}
     }
     Start-MatHost
@@ -90,18 +103,37 @@ function Confirm-MatInstallation([string]$Install,$Settings,[bool]$WasRunning,[b
         $state = if ($applied.Enabled) { 'ready' } else { 'disabled' }
         [void](Wait-MatManager $applied $state $stateFile)
     }
-    $identity = & $verify -InstallRoot $Install -Source $applied.Source
-    return [pscustomobject]@{result='verified-running'; host=$applied; components=$identity}
+    $identity = & $verify -InstallRoot $Install -Source $applied.Source -ExpectedFiles $Release.Files
+    $result = [pscustomobject]@{result='verified-running'; host=$applied; components=$identity}
+    if ($identity.publisherState -eq 'pending-audio-engine') { $result.result = 'installed-pending-audio-engine' }
+    if ($FullHost) { $result | Add-Member -NotePropertyName serviceWrapper -NotePropertyValue (Get-MatRunningWrapperIdentity $Install) }
+    return $result
 }
 function Undo-MatInstallation([string]$Install,[string]$Transaction) {
     Assert-MatProtectedPath $Transaction
     $previous = Read-MatRelease (Join-Path $Transaction 'previous.json') -Baseline
-    Assert-MatRestoreSource $Install (Join-Path $Transaction 'previous') $previous
     $journal = Get-Content -LiteralPath (Join-Path $Transaction 'journal.json') -Raw | ConvertFrom-Json
     if ($journal.installRoot -ne $Install) { throw 'Rollback record belongs to another Sunshine installation' }
-    if (Get-MatServiceRunning) { Stop-MatHost $Install }
+    $fullHost = [bool]$journal.fullHost
+    if ($journal.hasSwitchMarker -and !(Test-Path -LiteralPath (Join-Path $Transaction 'switch.ready'))) {
+        # No installation file or config byte has changed yet. Restore only
+        # the things that could already have stopped during quiescence.
+        try {
+            if ($journal.taskExisted) {
+                $savedTask = Get-MatPcmTask
+                if ($journal.taskEnabled -and $savedTask.State -eq 'Disabled') { Enable-ScheduledTask -InputObject $savedTask | Out-Null }
+                if ($journal.taskRunning -and (Get-MatPcmTask).State -ne 'Running') { Start-ScheduledTask -TaskName 'Sunshine MAT PCM' -TaskPath '\' }
+            }
+        } finally { if ($journal.running -and !(Get-MatServiceRunning $Install)) { Start-MatHost } }
+        return
+    }
+    Assert-MatRestoreSource $Install (Join-Path $Transaction 'previous') $previous -FullHost:$fullHost
+    if ($journal.manageTask) { Assert-MatTaskSession (Get-MatPcmTask) }
+    if (Get-MatServiceRunning $Install) { Stop-MatHost $Install }
+    elseif ($fullHost) { Wait-MatHostExit $Install }
     if ($journal.manageTask) { Suspend-MatPcmTask }
-    Restore-MatRelease $Install (Join-Path $Transaction 'previous') (Join-Path $Transaction 'withdrawn') $previous
+    $replaced = if ($journal.runtimeFiles) { Read-MatRelease (Join-Path $Transaction 'approved.json') -Baseline }
+    Restore-MatRelease $Install (Join-Path $Transaction 'previous') (Join-Path $Transaction 'withdrawn') $previous -FullHost:$fullHost -Replaced $replaced
     $config = Join-Path $Install 'config/sunshine.conf'
     [IO.File]::WriteAllBytes($config,[IO.File]::ReadAllBytes((Join-Path $Transaction 'sunshine.conf.before')))
     if ($journal.manageTask) {
@@ -113,6 +145,7 @@ function Undo-MatInstallation([string]$Install,[string]$Transaction) {
     if ($journal.running) {
         Start-MatHost
         $restored = Wait-MatPublication $config $Install
+        if ($fullHost) { [void](Get-MatRunningWrapperIdentity $Install) }
         $disk = Get-MatDiskSettings $config
         if ($restored.Source -ne $disk.Source -or $restored.Enabled -ne $disk.Enabled -or $restored.Sink -cne $disk.Sink) {
             throw 'Restored host did not apply the original MAT configuration'

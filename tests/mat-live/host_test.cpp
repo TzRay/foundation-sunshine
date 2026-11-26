@@ -294,11 +294,30 @@ RecoveryV2Contracts() {
     auto msg = profile;
     msg.clientPort = 50123;
     msg.verb = MAT_RECOVERY_READY;
-    Check(attempt.receive(msg, t + 9500ms) && attempt.start() && attempt.resumed());
+    Check(attempt.receive(msg, t + 9500ms) && attempt.start(t + 9600ms) && attempt.resumed(t + 9700ms));
     msg.verb = MAT_RECOVERY_PLAYING;
     Check(attempt.receive(msg, t + elapsed) == (elapsed < 10s));
     attempt.poll(t + 11s);
     Check(attempt.requested.load() == (elapsed >= 10s));
+  }
+  for (bool already_started : {false, true}) {
+    spatial_transport::MatAudioRecovery attempt;
+    attempt.initialize(123, 2, 99);
+    auto t = std::chrono::steady_clock::now();
+    auto profile = p;
+    profile.clientPort = 0;
+    Check(attempt.begin(profile, t + 10s));
+    auto msg = profile;
+    msg.clientPort = 50123;
+    msg.verb = MAT_RECOVERY_READY;
+    Check(attempt.receive(msg, t + 9500ms));
+    if (already_started) {
+      Check(attempt.start(t + 9999ms));
+      Check(!attempt.resumed(t + 10s));
+    } else {
+      Check(!attempt.start(t + 10s));
+    }
+    Check(attempt.requested.load());
   }
   spatial_transport::MatAudioRecovery ordered;
   ordered.initialize(123, 2, 99);

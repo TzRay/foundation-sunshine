@@ -240,19 +240,19 @@ namespace spatial_transport {
     return true;
   }
 
-  bool MatAudioRecovery::start() {
+  bool MatAudioRecovery::start(Clock::time_point now) {
     if (version_ != 2) return legacy_.start();
     std::lock_guard lock(mutex_);
-    if (expired(Clock::now()) || phase_ != Phase::preparing || !active_.clientPort) return false;
+    if (expired(now) || phase_ != Phase::preparing || !active_.clientPort) return false;
     phase_ = Phase::starting;
     auto m = active_; m.verb = MAT_RECOVERY_START; enqueue(m);
     return true;
   }
 
-  bool MatAudioRecovery::resumed() {
+  bool MatAudioRecovery::resumed(Clock::time_point now) {
     if (version_ != 2) return legacy_.resumed();
     std::lock_guard lock(mutex_);
-    if (expired(Clock::now()) || phase_ != Phase::starting) return false;
+    if (expired(now) || phase_ != Phase::starting) return false;
     installed_epoch_ = active_.newEpoch;
     installed_generation_ = active_.generation;
     phase_ = Phase::confirming;

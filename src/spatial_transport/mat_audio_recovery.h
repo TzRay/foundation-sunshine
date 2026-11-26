@@ -108,8 +108,8 @@ namespace spatial_transport {
         changed_.wait_for(lock, std::chrono::milliseconds(10));
       return !expired(Clock::now()) && phase_ == Phase::preparing && active_.clientPort && !cancelled();
     }
-    bool start();
-    bool resumed();
+    bool start(Clock::time_point now = Clock::now());
+    bool resumed(Clock::time_point now = Clock::now());
     void poll(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void fail(uint32_t reason);
     void fail_if_current(uint32_t reason, uint32_t serial);

@@ -2673,12 +2673,14 @@ namespace stream {
           }
           else {
             if (session->config.audio.mat_live_recovery) {
-              if (auto recovery = session->audio.recovery.take_outbound()) {
+              while (auto recovery = session->audio.recovery.take_outbound()) {
                 uint8_t wire[MAT_RECOVERY_V2_BYTES];
                 MatRecoveryEncode(wire, &*recovery);
                 if (send_control_payload(session, MAT_RECOVERY_PACKET_TYPE,
-                    std::string_view(reinterpret_cast<const char *>(wire), MatRecoverySize(&*recovery)), "MAT audio recovery") < 0)
+                    std::string_view(reinterpret_cast<const char *>(wire), MatRecoverySize(&*recovery)), "MAT audio recovery") < 0) {
                   session::stop(*session, session::stop_reason_e::audio_ended);
+                  break;
+                }
               }
             }
             if (session->config.mlFeatureFlags & ML_FF_HOST_SESSION_STATE) {
@@ -4406,6 +4408,12 @@ namespace stream {
       session->audio.timestamp += session->config.audio.packetDuration;
 
       const bool is_mat = audio::is_mat_codec(session->config.audio.codec);
+      const auto fail_mat_send = [&] {
+        if (is_mat) {
+          session->audio.mat_send_failed.store(true);
+          session->audio.mat_progress.wake();
+        }
+      };
       const auto send_audio = [&](platf::send_info_t &info, bool fec) {
         // The audio peer's port stays 0 until the client's audio ping arrives.
         const auto send_began = live_mat ? steady_now_us() : 0;
@@ -4416,7 +4424,7 @@ namespace stream {
           sent, info.would_block,
           [&] { note_measured_send(session.get(), info.header_size + static_cast<std::uint64_t>(info.payload_size)); },
           [&] { telemetry::hooks::count(session->launch_session_id, telemetry::hooks::counter_e::send_would_block_packets); },
-          [&] { if (is_mat) session->audio.mat_send_failed.store(true); });
+          fail_mat_send);
       };
 
       try {
@@ -4473,7 +4481,7 @@ namespace stream {
         } else {
           BOOST_LOG(error) << "Broadcast audio failed "sv << e.what();
         }
-        if (is_mat) session->audio.mat_send_failed.store(true);
+        fail_mat_send();
         if (!live_mat) std::this_thread::sleep_for(100ms);
       }
       if (live_mat) {
@@ -4783,7 +4791,7 @@ namespace stream {
       session->audio.recovery.fail(MAT_RECOVERY_BLOCKED);
       return false;
     }
-    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(MAT_RECOVERY_TIMEOUT_MS);
     MAT_AUDIO_RECOVERY prepare {};
     prepare.verb = MAT_RECOVERY_PREPARE;
     prepare.generation = 1;
@@ -4802,7 +4810,7 @@ namespace stream {
     }
     // Keep the token binary (a leading zero is valid). Ensure it is not empty.
     prepare.token[15] |= 1;
-    if (!session->audio.recovery.begin(prepare)) {
+    if (!session->audio.recovery.begin(prepare, deadline)) {
       session->audio.recovery.fail(MAT_RECOVERY_BLOCKED);
       return false;
     }
@@ -4963,19 +4971,21 @@ namespace stream {
           session->config.audio.mat_live->diagnostics.stage = "credit";
           const auto began = std::chrono::steady_clock::now();
           const auto deadline = began + mat_send_timeout;
-          const bool ready = session->audio.mat_progress.wait(minimum, deadline, cancelled);
+          const bool ready = session->audio.mat_progress.wait(minimum, deadline, [&] {
+            return cancelled() || session->audio.mat_send_failed.load();
+          });
           const auto elapsed = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
           ++credit_samples;
           credit_max_us = (std::max)(credit_max_us, elapsed);
           credit_over_10ms += elapsed >= 10000;
           credit_over_60ms += elapsed >= 60000;
           spatial_audio::require(!cancelled(), "Live MAT broadcast cancelled");
+          spatial_audio::require(!session->audio.mat_send_failed.load(), "Live MAT UDP send failed");
           if (!ready) {
             capture_fault("Live MAT broadcast deadline", minimum);
             captured_fault = true;
             throw std::runtime_error("Live MAT broadcast deadline");
           }
-          spatial_audio::require(!session->audio.mat_send_failed.load(), "Live MAT UDP send failed");
         };
         const auto emit = [&](const uint8_t *data, size_t n) {
           spatial_audio::require(!cancelled(), "Live MAT cancelled");
@@ -5148,6 +5158,7 @@ namespace stream {
                       << ", reason="sv << stop_reason_name(reason) << ']';
 
       session.shutdown_event->raise(true);
+      session.audio.mat_progress.wake();
     }
 
     bool

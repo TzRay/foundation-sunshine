@@ -60,9 +60,9 @@ static int audio_init(int cfg,const POPUS_MULTISTREAM_CONFIGURATION opus,void* c
  digest=EVP_MD_CTX_new();if(!digest||!EVP_DigestInit_ex(digest,EVP_sha256(),NULL)){audio_cleanup();return -1;}
  MockCapabilities caps={1,1,1,1};uint64_t now=GetTickCount64();if(!mock_device_init(&device,caps,now)){audio_cleanup();return -1;}
  output=mock_output_open(mock_device_sink(&device),1,MatLiveProfile.epoch,MatLiveProfile.domain,now,1000,3000);if(!output){audio_cleanup();return -1;}
- LI_MAT_PLAYBACK_CALLBACKS cb={audio_cycle,audio_end,NULL};LiSetMatPlaybackCallbacks(&cb);return 0;
+ LI_MAT_PLAYBACK_CALLBACKS cb={audio_cycle,audio_end,NULL};LiSetMatPlaybackCallbacksEx(&cb, sizeof(cb));return 0;
 }
-static void audio_cleanup(void){LiSetMatPlaybackCallbacks(NULL);if(output){mock_output_stop(output);outputStats=mock_output_poll(output,GetTickCount64());mock_output_free(output);output=NULL;}
+static void audio_cleanup(void){LiSetMatPlaybackCallbacksEx(NULL, 0);if(output){mock_output_stop(output);outputStats=mock_output_poll(output,GetTickCount64());mock_output_free(output);output=NULL;}
  mock_device_close(&device);EVP_MD_CTX_free(digest);digest=NULL;}
 static void forbidden_audio(char* p,int n){(void)p;(void)n;++audioDecodeCalls;}
 static int unhex(const char* s,unsigned char* out,int n){if(strlen(s)!=(size_t)n*2)return 0;for(int i=0;i<n;++i){unsigned v;if(sscanf(s+i*2,"%2x",&v)!=1)return 0;out[i]=(unsigned char)v;}return 1;}

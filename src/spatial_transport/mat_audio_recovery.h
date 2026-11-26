@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <deque>
 #include <optional>
 
 namespace spatial_transport {
@@ -117,7 +118,24 @@ namespace spatial_transport {
     uint64_t installed_epoch_ = 0, issued_epoch_ = 0;
     uint32_t issued_ssrc_ = 0, installed_generation_ = 0;
     MAT_AUDIO_RECOVERY active_ {};
-    std::optional<MAT_AUDIO_RECOVERY> outbound_;
+    std::deque<MAT_AUDIO_RECOVERY> outbound_;
+    using Clock = std::chrono::steady_clock;
+    void enqueue(const MAT_AUDIO_RECOVERY &message) {
+      if (!outbound_.empty() && outbound_.back().generation == message.generation &&
+          outbound_.back().verb == message.verb) {
+        outbound_.back() = message;
+      } else {
+        outbound_.push_back(message);
+      }
+    }
+    bool expired(Clock::time_point now) {
+      if ((phase_ == Phase::preparing || phase_ == Phase::starting || phase_ == Phase::confirming) &&
+          now >= deadline_) {
+        fail_locked(MAT_RECOVERY_RETRYABLE);
+        return true;
+      }
+      return false;
+    }
     std::chrono::steady_clock::time_point deadline_ {};
 
     void fail_locked(uint32_t reason) {
@@ -130,7 +148,7 @@ namespace spatial_transport {
         auto m = active_;
         m.verb = MAT_RECOVERY_FAIL;
         m.reason = reason;
-        outbound_ = m;
+        enqueue(m);
       }
       changed_.notify_all();
     }
@@ -142,7 +160,7 @@ namespace spatial_transport {
       installed_epoch_ = issued_epoch_ = epoch;
       issued_ssrc_ = ssrc;
     }
-    bool receive(const MAT_AUDIO_RECOVERY &m) {
+    bool receive(const MAT_AUDIO_RECOVERY &m, Clock::time_point now = Clock::now()) {
       if (MatRecoveryVersion(&m) != version_) return false;
       if (version_ != 2) return MatAudioRecoveryV1::receive(m);
       std::lock_guard lock(mutex_);
@@ -163,12 +181,12 @@ namespace spatial_transport {
         fail_locked(m.reason);
         return true;
       }
-      if (phase_ == Phase::failed || phase_ == Phase::blocked) return false;
+      if (expired(now) || phase_ == Phase::failed || phase_ == Phase::blocked) return false;
       if (m.verb == MAT_RECOVERY_READY) {
         if (!m.clientPort || (active_.clientPort && active_.clientPort != m.clientPort)) return false;
         if (phase_ == Phase::preparing) active_.clientPort = m.clientPort;
         else if (phase_ == Phase::starting || phase_ == Phase::confirming || phase_ == Phase::playing) {
-          auto reply = active_; reply.verb = MAT_RECOVERY_START; outbound_ = reply;
+          auto reply = active_; reply.verb = MAT_RECOVERY_START; enqueue(reply);
         }
         else return false;
       }
@@ -183,7 +201,7 @@ namespace spatial_transport {
       changed_.notify_all();
       return true;
     }
-    bool begin(MAT_AUDIO_RECOVERY &profile) {
+    bool begin(MAT_AUDIO_RECOVERY &profile, Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(MAT_RECOVERY_TIMEOUT_MS)) {
       if (version_ != 2) return MatAudioRecoveryV1::begin(profile);
       std::lock_guard lock(mutex_);
       if (phase_ == Phase::blocked || phase_ == Phase::preparing || phase_ == Phase::starting ||
@@ -198,10 +216,10 @@ namespace spatial_transport {
       profile.reason = MAT_RECOVERY_RETRYABLE;
       active_ = profile;
       active_.verb = MAT_RECOVERY_PREPARE;
-      outbound_ = active_;
+      enqueue(active_);
       phase_ = Phase::preparing;
       if (attempts_ < 5) ++attempts_;
-      deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(MAT_RECOVERY_TIMEOUT_MS);
+      deadline_ = deadline;
       requested.store(true);
       suspended.store(true);
       return true;
@@ -212,20 +230,20 @@ namespace spatial_transport {
       std::unique_lock lock(mutex_);
       while (phase_ == Phase::preparing && !active_.clientPort && !cancelled() && std::chrono::steady_clock::now() < deadline)
         changed_.wait_for(lock, std::chrono::milliseconds(10));
-      return phase_ == Phase::preparing && active_.clientPort && !cancelled();
+      return !expired(Clock::now()) && phase_ == Phase::preparing && active_.clientPort && !cancelled();
     }
     bool start() {
       if (version_ != 2) return MatAudioRecoveryV1::start();
       std::lock_guard lock(mutex_);
-      if (phase_ != Phase::preparing || !active_.clientPort) return false;
+      if (expired(Clock::now()) || phase_ != Phase::preparing || !active_.clientPort) return false;
       phase_ = Phase::starting;
-      auto m = active_; m.verb = MAT_RECOVERY_START; outbound_ = m;
+      auto m = active_; m.verb = MAT_RECOVERY_START; enqueue(m);
       return true;
     }
     bool resumed() {
       if (version_ != 2) return MatAudioRecoveryV1::resumed();
       std::lock_guard lock(mutex_);
-      if (phase_ != Phase::starting) return false;
+      if (expired(Clock::now()) || phase_ != Phase::starting) return false;
       installed_epoch_ = active_.newEpoch;
       installed_generation_ = active_.generation;
       phase_ = Phase::confirming;
@@ -235,8 +253,7 @@ namespace spatial_transport {
     void poll(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
       if (version_ != 2) return;
       std::lock_guard lock(mutex_);
-      if (phase_ == Phase::confirming && now >= deadline_)
-        fail_locked(MAT_RECOVERY_RETRYABLE);
+      expired(now);
     }
     void fail(uint32_t reason) {
       if (version_ != 2) return MatAudioRecoveryV1::fail(reason);
@@ -258,7 +275,10 @@ namespace spatial_transport {
     std::optional<MAT_AUDIO_RECOVERY> take_outbound() {
       if (version_ != 2) return MatAudioRecoveryV1::take_outbound();
       std::lock_guard lock(mutex_);
-      auto result = outbound_; outbound_.reset(); return result;
+      if (outbound_.empty()) return {};
+      auto result = outbound_.front();
+      outbound_.pop_front();
+      return result;
     }
   };
 }

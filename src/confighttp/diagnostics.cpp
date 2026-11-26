@@ -774,7 +774,8 @@ namespace confighttp::diagnostics {
       const auto desktop = object_publisher ? spatial_audio::mat_capture_process.desktop_selection() : nullptr;
       ULONG selection_generation = 0;
       const auto desktop_endpoint = desktop ? desktop->active(&selection_generation) : std::string {};
-      if (desktop) output["endpoint_generation"] = selection_generation;
+      if (desktop || snapshot.endpoint_generation)
+        output["endpoint_generation"] = desktop ? selection_generation : snapshot.endpoint_generation;
       const bool desktop_switching = !desktop_endpoint.empty();
       const bool object_audio = snapshot.running && desktop_switching && spatial_audio::mat_capture_process.has_object_audio();
       if (config::audio.mat_source == "objects") output["object_endpoint_identity"] = false;

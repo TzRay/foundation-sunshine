@@ -1,4 +1,5 @@
 #include "automatic_capture.h"
+#include "../../src/spatial_audio/mat_capture_identity.h"
 #include "capture_options.h"
 #include "capture_runtime_hashes.h"
 #include "components.h"
@@ -12,6 +13,7 @@ int RunBedManager(int argc, wchar_t **argv);
 int RunNativeOutput(int argc, wchar_t **argv);
 int RunAudioSessions(int argc, wchar_t **argv);
 static std::wstring automaticUserSid;
+static DWORD automaticOwnerPid;
 static std::wstring desktopEndpoint;
 static std::unique_ptr<spatial_audio::MatDesktopEndpoint> desktopSelection;
 static HANDLE objectsActive;
@@ -96,6 +98,9 @@ wmain(int argc, wchar_t **argv) {
       const auto host = fs::path(native_mat_guard::image(owner.process()));
       const auto expected = image.parent_path().parent_path().parent_path() / L"sunshine.exe";
       require(_wcsicmp(host.c_str(), expected.c_str()) == 0 && spatial_audio::mat_protected_entry(host), "MAT owner must be this installation's Sunshine");
+      if (spatial_audio::mat_capture_identity(owner.process()) != spatial_audio::mat_capture_identity(GetCurrentProcess()))
+        return 8;
+      automaticOwnerPid = GetProcessId(owner.process());
       automaticUserSid = argv[5];
       if (argc == 7) {
         desktopEndpoint = argv[6];
@@ -321,7 +326,7 @@ wmain(int argc, wchar_t **argv) {
     descriptor.epoch = epoch;
     descriptor.qpc_hz = receiver::hz();
     printf("ATTACHED source=plugin-objects-to-native-MAT engine=%lu fileInput=0 endpointChange=0\n", pid);
-    Serve(shared, pipe, descriptor);
+    Serve(shared, pipe, descriptor, {}, automaticOwnerPid);
     InterlockedExchange(&ring->stop, 1);
     controller.join();
     require(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0 && ring->status == 2 && !ring->error, "Plugin hooks did not restore cleanly");

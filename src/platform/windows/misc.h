@@ -147,6 +147,8 @@ namespace platf {
    */
   HANDLE
   retrieve_users_token(bool elevated);
+  HANDLE
+  retrieve_users_token(bool elevated, bool &no_user);
 
   /**
    * @brief Retrieve the active interactive user's token for the GUI's local credential.

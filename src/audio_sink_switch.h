@@ -10,6 +10,15 @@
 #include <string>
 
 namespace audio_sink_switch {
+  enum class session_update { unchanged, policy, target };
+
+  template<class Target>
+  session_update classify_session_update(bool prior_host, bool desired_host, bool prior_keep, bool desired_keep, Target target) {
+    if (prior_host != desired_host && target(prior_host) != target(desired_host)) return session_update::target;
+    return prior_keep != desired_keep ? session_update::policy : session_update::unchanged;
+  }
+
+
   // Acquire the new user's lease before retiring the prior helper. If acquisition
   // throws, the old lease remains live and can still restore its own defaults.
   template<class Route, class Acquire>

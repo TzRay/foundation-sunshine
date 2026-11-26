@@ -375,7 +375,8 @@ namespace platf {
   }
 
   static HANDLE
-  retrieve_user_token(bool elevated, config_session_binding::user_token_purpose_e purpose) {
+  retrieve_user_token(bool elevated, config_session_binding::user_token_purpose_e purpose, bool *no_user = nullptr) {
+    if (no_user) *no_user = false;
     constexpr DWORD invalid_session_id = 0xFFFFFFFF;
     HANDLE userToken;
     TOKEN_ELEVATION_TYPE elevationType;
@@ -401,12 +402,15 @@ namespace platf {
     if (invalid_session_id == session_id) {
       // No active user session is expected while Windows is at the sign-in
       // screen. Keep the diagnostic useful without logging every retry.
+      if (no_user) *no_user = true;
       log_no_active_user_session();
       return nullptr;
     }
 
     // Get the user token for the active user session
     if (!WTSQueryUserToken(session_id, &userToken)) {
+      const auto error = GetLastError();
+      if (no_user) *no_user = error == ERROR_NO_TOKEN || error == ERROR_NO_SUCH_LOGON_SESSION;
       BOOST_LOG(debug) << "QueryUserToken failed for session " << session_id << ", this would prevent commands from launching under the users profile.";
       return nullptr;
     }
@@ -455,6 +459,11 @@ namespace platf {
   HANDLE
   retrieve_users_token(bool elevated) {
     return retrieve_user_token(elevated, config_session_binding::user_token_purpose_e::capture);
+  }
+
+  HANDLE
+  retrieve_users_token(bool elevated, bool &no_user) {
+    return retrieve_user_token(elevated, config_session_binding::user_token_purpose_e::capture, &no_user);
   }
 
   HANDLE

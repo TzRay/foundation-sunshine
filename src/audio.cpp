@@ -698,26 +698,21 @@ namespace audio {
 
     while (!shutdown_event->peek()) {
       const bool desired_host_audio = host_audio();
-      if (config::audio.keep_sink_default != applied_keep_default) {
-        applied_keep_default = config::audio.keep_sink_default;
-        if (desired_host_audio == applied_host_audio && !apply_host_audio_sink(desired_host_audio, true)) return;
-      }
-      if (desired_host_audio != applied_host_audio) {
-        if (target_sink_for(desired_host_audio) != target_sink_for(applied_host_audio)) {
-          mic.reset();
-          if (!apply_host_audio_sink(desired_host_audio)) {
-            BOOST_LOG(error) << "Audio capture: failed to switch audio sink for host_audio change"sv;
-            return;
-          }
-          applied_host_audio = desired_host_audio;
-          mic = reopen_microphone(applied_host_audio);
-          if (!mic) {
-            return;  // only the end of the stream leaves it empty
-          }
+      const bool desired_keep = config::audio.keep_sink_default;
+      const auto update = audio_sink_switch::classify_session_update(applied_host_audio, desired_host_audio,
+        applied_keep_default, desired_keep, target_sink_for);
+      applied_keep_default = desired_keep;
+      applied_host_audio = desired_host_audio;
+      if (update == audio_sink_switch::session_update::target) {
+        mic.reset();
+        if (!apply_host_audio_sink(desired_host_audio)) {
+          BOOST_LOG(error) << "Audio capture: failed to switch audio sink for host_audio change"sv;
+          return;
         }
-        else {
-          applied_host_audio = desired_host_audio;
-        }
+        mic = reopen_microphone(applied_host_audio);
+        if (!mic) return;
+      } else if (update == audio_sink_switch::session_update::policy && !apply_host_audio_sink(desired_host_audio, true)) {
+        return;
       }
       std::vector<float> sample_buffer;
       // the capture layout can change with the host-playback switch: the size follows the current one

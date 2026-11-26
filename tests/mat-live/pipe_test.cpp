@@ -192,6 +192,8 @@ StatusIdentityAndFirstError() {
     "Endpoint accepted a replaced engine");
   CheckPipe(status.identify_source(12, 100, 34, 200, "native", "endpoint-a", first.lease_generation),
     "Authenticated source endpoint");
+  status.confirm_endpoint_generation(12, 100, 7);
+  status.confirm_endpoint_generation(12, 101, 9);
   status.started();
   status.failed("First pipe fault", "pipe_payload", spatial_audio::MatLiveStatus::PipePosition { 17, 8 });
   status.failed("Secondary session exit", "pacing");
@@ -204,7 +206,9 @@ StatusIdentityAndFirstError() {
       failed.timings.at("pipe_read").samples == 250 && failed.timings.at("pipe_read").over_60ms == 1,
     "Secondary failure or observer hid the first cause/current source");
   status.released(true);
+  CheckPipe(status.snapshot().endpoint_generation == 7, "released lease lost confirmed endpoint generation");
   status.acquired(12, 100, 34, 200);
+  CheckPipe(!status.snapshot().endpoint_generation, "reconnect inherited the prior endpoint generation");
   CheckPipe(!status.identify_source(12, 100, 34, 200, "native", "stale", first.lease_generation),
     "A status poll from an old lease identified a reconnected lease");
   const auto reconnected = status.snapshot();
@@ -260,6 +264,38 @@ AutomaticLifetime() {
     LocalFree(descriptor);
     CheckPipe(accepted == expected, "Installed capture ACL policy");
   }
+  const auto host = spatial_audio::mat_capture_identity(GetCurrentProcess());
+  auto different = host;
+  ++different.session;
+  CheckPipe(host != different, "same account in another session must be isolated");
+  different = host;
+  different.sid = L"S-1-0-0";
+  CheckPipe(host != different, "another account cannot own automatic MAT capture");
+  PSECURITY_DESCRIPTOR endpoint_sd = nullptr;
+  CheckPipe(ConvertStringSecurityDescriptorToSecurityDescriptorW(spatial_audio::mat_endpoint_sddl(host).c_str(),
+    SDDL_REVISION_1, &endpoint_sd, nullptr), "private endpoint ACL");
+  PACL endpoint_dacl = nullptr;
+  BOOL has_dacl = FALSE, defaulted = FALSE;
+  CheckPipe(GetSecurityDescriptorDacl(endpoint_sd, &has_dacl, &endpoint_dacl, &defaulted) &&
+    has_dacl && endpoint_dacl && endpoint_dacl->AceCount == 2, "endpoint only permits host and SYSTEM");
+  PSID host_sid = nullptr;
+  CheckPipe(ConvertStringSidToSidW(host.sid.c_str(), &host_sid), "host sid");
+  for (DWORD n = 0; n < endpoint_dacl->AceCount; ++n) {
+    void *entry = nullptr;
+    CheckPipe(GetAce(endpoint_dacl, n, &entry), "endpoint ACE");
+    const auto *ace = static_cast<ACCESS_ALLOWED_ACE *>(entry);
+    CheckPipe(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && (EqualSid((PSID)&ace->SidStart, host_sid) ||
+      IsWellKnownSid((PSID)&ace->SidStart, WinLocalSystemSid)), "unexpected endpoint principal");
+  }
+  SECURITY_ATTRIBUTES endpoint_attributes {sizeof(endpoint_attributes), endpoint_sd, FALSE};
+  const auto ename = L"Local\\SunshineTestEndpointAccess-" + std::to_wstring(GetCurrentProcessId());
+  spatial_audio::MatDesktopEndpoint parent(ename, true, &endpoint_attributes);
+  spatial_audio::MatDesktopEndpoint child(ename, false);
+  auto generation = parent.select(L"test");
+  child.complete(generation, L"test");
+  CheckPipe(parent.ready(generation), "same account can confirm the endpoint");
+  LocalFree(host_sid);
+  LocalFree(endpoint_sd);
   const auto name = L"Local\\SunshineMatLiveOwner-test-" + std::to_wstring(GetCurrentProcessId());
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   CheckPipe(ConvertStringSecurityDescriptorToSecurityDescriptorW(spatial_audio::mat_capture_stop_sddl, SDDL_REVISION_1, &descriptor, nullptr), "Owner stop ACL");
@@ -723,7 +759,7 @@ Restart(unsigned mode) {
         const auto read = [&](int role) { return defaults[role]; };
         const auto write = [&](int role, const std::wstring &endpoint) { defaults[role] = endpoint; };
         const auto save = [](const auto &) {};
-        if (opening) { route.take(owner, L"capture", read, write, save); ++starts; }
+        if (opening) { route.take(owner, L"capture", read, write, save, [](size_t, const char *error) { throw std::runtime_error(error); }); ++starts; }
         else { route.release(owner, read, write, save, [](int, const char *) {}); ++restores; }
       });
     }

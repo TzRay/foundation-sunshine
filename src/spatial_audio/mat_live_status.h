@@ -32,6 +32,7 @@ namespace spatial_audio {
       uint32_t publisher_pid = 0, engine_pid = 0;
       uint64_t publisher_created = 0, engine_created = 0;
       uint64_t lease_generation = 0;
+      uint32_t endpoint_generation = 0;
       std::map<std::string, Timing> timings;
       const char *
       state() const {
@@ -57,6 +58,7 @@ namespace spatial_audio {
         value_.first_error_time_ms = value_.error_count = 0;
         value_.source.clear();
         value_.endpoint.clear();
+        value_.endpoint_generation = 0;
         value_.timings.clear();
         value_.publisher_pid = publisher_pid;
         value_.publisher_created = publisher_created;
@@ -103,6 +105,11 @@ namespace spatial_audio {
     record_timing(const std::string &stage, uint64_t samples, uint64_t max_us, uint64_t over_10ms = 0, uint64_t over_60ms = 0) {
       std::lock_guard lock(mutex_);
       value_.timings[stage] = { samples, max_us, over_10ms, over_60ms, now_ms() };
+    }
+    void confirm_endpoint_generation(uint32_t pid, uint64_t created, uint32_t generation) {
+      std::lock_guard lock(mutex_);
+      if (value_.leases && pid == value_.publisher_pid && created == value_.publisher_created)
+        value_.endpoint_generation = generation;
     }
     // A fresh manager heartbeat may identify the endpoint only when it names
     // the publisher and engine already authenticated by the active pipe lease.

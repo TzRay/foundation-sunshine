@@ -57,10 +57,13 @@ namespace spatial_audio {
         require(std::chrono::steady_clock::now() < deadline, "No PCM from the selected desktop audio endpoint");
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
-      if (target_.switch_default && !route_) {
+      if ((target_.switch_default || config::audio.keep_sink_default) && !route_) {
         auto selected = std::make_unique<MatDesktopRoute>();
         selected->acquire(target_.endpoint, deadline, cancelled, config::audio.keep_sink_default);
         route_ = std::move(selected);
+      } else if (route_) {
+        if (!target_.switch_default && !config::audio.keep_sink_default) route_.reset();
+        else route_->keep_default(config::audio.keep_sink_default);
       }
     }
     void verify(const NativeMatPipeSource &pipe) const override {
@@ -68,6 +71,7 @@ namespace spatial_audio {
       require(selection_ && selection_ == mat_capture_process.desktop_selection() &&
         mat_capture_process.owns_publisher(id.publisher_pid, id.publisher_created),
         "The active MAT pipe belongs to a different source");
+      mat_live_status.confirm_endpoint_generation(id.publisher_pid, id.publisher_created, generation_);
     }
   };
 

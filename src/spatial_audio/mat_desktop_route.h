@@ -61,6 +61,10 @@ namespace spatial_audio {
     void acquire(const std::string &endpoint, std::chrono::steady_clock::time_point deadline,
                  const std::function<bool()> &cancelled, bool keep_default = false) {
       const auto token = user_token();
+      acquire_as(token, endpoint, deadline, cancelled, keep_default);
+    }
+    void acquire_as(const audio_route::Handle &token, const std::string &endpoint,
+                    std::chrono::steady_clock::time_point deadline, const std::function<bool()> &cancelled, bool keep_default) {
       audio_route::recover_user_route(image(), token.get(), deadline, cancelled);
       if ((cancelled && cancelled()) || std::chrono::steady_clock::now() >= deadline)
         throw std::runtime_error("Desktop audio route cancelled or expired before selection");

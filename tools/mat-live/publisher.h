@@ -163,7 +163,7 @@ Io(HANDLE pipe, void *buffer, DWORD size, bool write, DWORD timeout, std::functi
   return transfer.transfer(pipe, buffer, size, write, timeout, [&] { return interrupted || cancelled(); });
 }
 static PSECURITY_DESCRIPTOR
-PipeAcl(bool medium_integrity = false) {
+PipeAcl(bool medium_integrity = false, bool owner_only = false) {
   HANDLE token {};
   require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE, "Pipe token");
   DWORD size = 0;
@@ -174,7 +174,9 @@ PipeAcl(bool medium_integrity = false) {
   require(okay, "Pipe token user");
   LPWSTR sid {};
   require(ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(bytes.data())->User.Sid, &sid) != FALSE, "Pipe SID");
-  std::wstring acl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + std::wstring(sid) + L")";
+  std::wstring acl = L"D:P(A;;GA;;;SY)";
+  if (!owner_only) acl += L"(A;;GA;;;BA)";
+  acl += L"(A;;GA;;;" + std::wstring(sid) + L")";
   LocalFree(sid);
   if (medium_integrity) acl += L"S:(ML;;NW;;;ME)";
   PSECURITY_DESCRIPTOR result {};
@@ -182,8 +184,9 @@ PipeAcl(bool medium_integrity = false) {
   return result;
 }
 static void
-Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descriptor, std::function<void(bool)> route = {}) {
-  auto acl = PipeAcl();
+Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descriptor, std::function<void(bool)> route = {},
+      DWORD owner_pid = 0) {
+  auto acl = PipeAcl(owner_pid != 0, owner_pid != 0);
   SECURITY_ATTRIBUTES attributes { sizeof(attributes), acl, FALSE };
   try {
     while (!interrupted) {
@@ -199,6 +202,7 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 131072, 4096, 0, &attributes);
       require(pipe != INVALID_HANDLE_VALUE, "Exclusive local MAT pipe");
       mat_capture::PipeIo transfer;
+      DWORD pipe_error = ERROR_SUCCESS;
       const auto io = [&](void *buffer, DWORD size, bool write, DWORD timeout, std::function<bool()> cancelled = [] { return false; }) {
         return transfer.transfer(pipe, buffer, size, write, timeout, [&] { return interrupted || cancelled(); });
       };
@@ -227,7 +231,7 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
       try {
         OVERLAPPED o {};
         o.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        require(o.hEvent != nullptr, "Pipe connect event");
+        if (!o.hEvent) { pipe_error = GetLastError(); throw std::runtime_error("Pipe connect event"); }
         BOOL connected = ConnectNamedPipe(pipe, &o);
         DWORD code = connected ? 0 : GetLastError();
         if (!connected && code == ERROR_PIPE_CONNECTED) connected = TRUE;
@@ -243,9 +247,15 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
             if (shared.failed || shared.ended) CancelIoEx(pipe, &o);
           }
           connected = GetOverlappedResult(pipe, &o, &n, TRUE);
+          if (!connected) code = GetLastError();
         }
         CloseHandle(o.hEvent);
-        if (connected) GetNamedPipeClientProcessId(pipe, &reader_pid);
+        if (!connected) { pipe_error = code; throw std::runtime_error("Live source connection"); }
+        if (!GetNamedPipeClientProcessId(pipe, &reader_pid) && owner_pid) {
+          pipe_error = GetLastError();
+          throw std::runtime_error("Identify MAT consuming process");
+        }
+        if (owner_pid && reader_pid != owner_pid) throw std::runtime_error("MAT consuming process differs from its owner");
         const auto unavailable = [&] {std::lock_guard lock(shared.mutex);return shared.failed||shared.ended; };
         char command[8];
         require(connected && io(command, 8, false, 2000, unavailable), "Live source lease open");
@@ -291,7 +301,10 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
           // Read only commands from this lease. The route owner and its first
           // role snapshot survive a logical restart on the same physical pipe.
           DWORD available = 0;
-          require(PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr), "Live source consumer disconnected");
+          if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
+            pipe_error = GetLastError();
+            throw std::runtime_error("Live source consumer disconnected");
+          }
           if (available) {
             stage = "pipe_restart";
             require(restart_supported && io(command, 8, false, 2000, unavailable) && !memcmp(command, "MCAPREST", 8),
@@ -391,7 +404,7 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
         event.publisher = GetCurrentProcessId();
         event.reader = reader_pid;
         event.epoch = descriptor.epoch;
-        event.win32 = transfer.error();
+        event.win32 = pipe_error ? pipe_error : transfer.error();
         std::string_view(e.what()).copy(event.detail, sizeof(event.detail) - 1);
         {
           std::lock_guard lock(shared.mutex);

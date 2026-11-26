@@ -147,6 +147,12 @@ namespace spatial_transport {
       if (phase_ == Phase::blocked) return;
       if (phase_ == Phase::failed && reason != MAT_RECOVERY_BLOCKED) return;
       phase_ = reason == MAT_RECOVERY_BLOCKED ? Phase::blocked : Phase::failed;
+      if (phase_ == Phase::blocked && background_.verb == MAT_BG_RESUMING) {
+        // A source can become permanently unavailable before PREPARE exists.
+        // A v2 FAIL for the fenced generation cannot acknowledge that outcome.
+        background_.verb = MAT_BG_BLOCKED;
+        background_reply_ = true;
+      }
       requested.store(true);
       suspended.store(true);
       if (active_.generation) {

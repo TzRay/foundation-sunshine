@@ -26,6 +26,7 @@ namespace spatial_transport {
   class MatSendProgress {
     std::mutex mutex_;
     std::condition_variable changed_;
+    uint64_t waiting_for_ = 0;
 
   public:
     std::atomic<uint64_t> completed { 0 };
@@ -40,22 +41,29 @@ namespace spatial_transport {
     void finish(bool notify) {
       {
         std::lock_guard lock(mutex_);
-        completed.fetch_add(1, std::memory_order_release);
+        notify |= completed.fetch_add(1, std::memory_order_release) + 1 == waiting_for_;
       }
       if (notify) changed_.notify_all();
+    }
+
+    void wake() {
+      std::lock_guard lock(mutex_);
+      changed_.notify_all();
     }
 
     template<class Cancel>
     bool wait(uint64_t minimum, std::chrono::steady_clock::time_point deadline, Cancel cancelled) {
       using namespace std::chrono_literals;
       std::unique_lock lock(mutex_);
+      waiting_for_ = minimum;
       while (completed.load(std::memory_order_acquire) < minimum) {
-        if (cancelled() || std::chrono::steady_clock::now() >= deadline) return false;
+        if (cancelled() || std::chrono::steady_clock::now() >= deadline) break;
         // Global cancellation has a separate event. Bound its observation
         // without polling the sender every 50 microseconds.
         changed_.wait_until(lock, (std::min)(deadline, std::chrono::steady_clock::now() + 10ms));
       }
-      return !cancelled();
+      waiting_for_ = 0;
+      return completed.load(std::memory_order_acquire) >= minimum && !cancelled();
     }
   };
 }

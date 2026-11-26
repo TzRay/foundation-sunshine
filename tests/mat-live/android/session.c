@@ -47,7 +47,7 @@ static int audio_init(int config,POPUS_MULTISTREAM_CONFIGURATION opus,void* ctx,
     (void)config;(void)opus;(void)ctx;(void)flags;Scope s=enter();if(!s.env)return -1;
     int okay=leave(s,(*s.env)->CallBooleanMethod(s.env,active->audio,active->init,NegotiatedAudioCodec,(jlong)MatLiveProfile.epoch,(jlong)MatLiveProfile.domain));
     if(okay&&NegotiatedAudioCodec==AUDIO_CODEC_MAT_LIVE) {
-        LI_MAT_PLAYBACK_CALLBACKS cb={audio_cycle,audio_end,NULL};LiSetMatPlaybackCallbacks(&cb);
+        LI_MAT_PLAYBACK_CALLBACKS cb={audio_cycle,audio_end,NULL};LiSetMatPlaybackCallbacksEx(&cb, sizeof(cb));
     }
     return okay?0:-1;
 }
@@ -58,7 +58,7 @@ static void opus_sample(char* bytes,int n) {
     if(buffer)(*s.env)->DeleteLocalRef(s.env,buffer);leave(s,okay);
 }
 static void audio_cleanup(void) {
-    LiSetMatPlaybackCallbacks(NULL);Scope s=enter();if(!s.env)return;
+    LiSetMatPlaybackCallbacksEx(NULL, 0);Scope s=enter();if(!s.env)return;
     (*s.env)->CallVoidMethod(s.env,active->audio,active->close);leave(s,1);
 }
 static int video_setup(int format,int width,int height,int fps,void* ctx,int flags) {

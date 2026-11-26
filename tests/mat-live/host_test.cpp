@@ -22,22 +22,23 @@ End(void *, uint64_t n) {
   return n == unsigned(frames);
 }
 static void
-Check(bool b) {
-  if (!b) throw std::runtime_error("test assertion");
+CheckAt(bool b, int line) {
+  if (!b) throw std::runtime_error("test assertion at line " + std::to_string(line));
 }
+#define Check(...) CheckAt((__VA_ARGS__), __LINE__)
 static void
 SendProgressContracts() {
   using namespace std::chrono_literals;
   spatial_transport::MatSendProgress progress;
   std::thread sender([&] {
     std::this_thread::sleep_for(2ms);
-    for (unsigned i = 0; i < 4; ++i) progress.finish(i == 3);
+    for (unsigned i = 0; i < 3; ++i) progress.finish(false);
   });
-  const bool notified = progress.wait(1, std::chrono::steady_clock::now() + 100ms, [] { return false; });
+  const bool notified = progress.wait(3, std::chrono::steady_clock::now() + 100ms, [] { return false; });
   sender.join();
-  Check(notified && progress.completed.load() == 4);
+  Check(notified && progress.completed.load() == 3);
   // Completion before a waiter starts is retained by the counter.
-  Check(progress.wait(4, std::chrono::steady_clock::now(), [] { return false; }));
+  Check(progress.wait(3, std::chrono::steady_clock::now(), [] { return false; }));
   Check(!progress.wait(5, std::chrono::steady_clock::now(), [] { return false; }));
   Check(!progress.wait(5, std::chrono::steady_clock::now() + 100ms, [] { return true; }));
 }
@@ -120,7 +121,7 @@ RecoveryCreditFailure() {
   progress.finish(true);
   Check(progress.wait(submitted, std::chrono::steady_clock::now(), active) && !recovery.blocked());
   recovery.fail(MAT_RECOVERY_RETRYABLE);
-  recovery.take_outbound();
+  while (recovery.take_outbound()) {}
   Check(!recovery.wait_retry([] { return true; }));
   Check(!recovery.take_outbound()); // Cancellation schedules no new PREPARE.
   std::cout << "PASS recovery credit reset failure, next generation, outstanding-send barrier and cancelled retry\n";
@@ -211,7 +212,9 @@ RecoveryV2Contracts() {
   Check(recovery.receive(ready) && recovery.start() && recovery.resumed());
   played = ready; played.verb = MAT_RECOVERY_PLAYING; Check(recovery.receive(played));
   Check(recovery.receive(ready)); // Duplicate READY only repeats START.
-  Check(recovery.take_outbound()->verb == MAT_RECOVERY_START);
+  bool saw_start = false;
+  while (auto queued = recovery.take_outbound()) saw_start = queued->verb == MAT_RECOVERY_START;
+  Check(saw_start);
   played.verb = MAT_RECOVERY_STABLE; Check(recovery.receive(played));
   auto began = std::chrono::steady_clock::now();
   Check(recovery.wait_retry([] { return false; }));
@@ -224,6 +227,30 @@ RecoveryV2Contracts() {
   began = std::chrono::steady_clock::now();
   Check(!recovery.wait_retry([&] { return std::chrono::steady_clock::now() - began >= 20ms; }));
   Check(std::chrono::steady_clock::now() - began < 100ms);
+  for (auto elapsed : {9900ms, 10000ms, 10100ms}) {
+    spatial_transport::MatAudioRecovery attempt;
+    attempt.initialize(123, 2, 99);
+    auto t = std::chrono::steady_clock::now();
+    auto profile = p;
+    profile.clientPort = 0;
+    Check(attempt.begin(profile, t + 10s));
+    auto msg = profile;
+    msg.clientPort = 50123;
+    msg.verb = MAT_RECOVERY_READY;
+    Check(attempt.receive(msg, t + 9500ms) && attempt.start() && attempt.resumed());
+    msg.verb = MAT_RECOVERY_PLAYING;
+    Check(attempt.receive(msg, t + elapsed) == (elapsed < 10s));
+    attempt.poll(t + 11s);
+    Check(attempt.requested.load() == (elapsed >= 10s));
+  }
+  spatial_transport::MatAudioRecovery ordered;
+  ordered.initialize(123, 2, 99);
+  Check(ordered.begin(p));
+  ordered.fail(MAT_RECOVERY_BLOCKED);
+  ordered.fail(MAT_RECOVERY_BLOCKED);
+  Check(ordered.take_outbound()->verb == MAT_RECOVERY_PREPARE);
+  auto last = ordered.take_outbound();
+  Check(last && last->verb == MAT_RECOVERY_FAIL && last->reason == MAT_RECOVERY_BLOCKED && !ordered.take_outbound());
   // Both negotiated wire layouts remain exact; v2 reason and version must be valid.
   uint8_t bytes[MAT_RECOVERY_V2_BYTES]; MAT_AUDIO_RECOVERY decoded {};
   MatRecoveryEncode(bytes, &blocked); Check(MatRecoveryDecode(bytes, sizeof(bytes), &decoded));

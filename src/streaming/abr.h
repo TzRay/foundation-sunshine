@@ -14,6 +14,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -40,6 +41,12 @@ namespace abr {
     int client_max_kbps = -1;
   };
 
+  struct packet_sample_t {
+    std::uint32_t expected, missing, coverage_gaps, delivered_frames;
+    bool trusted, reset_window;
+  };
+  constexpr std::uint32_t minimum_packet_sample = 100;
+
   /// Network feedback from client
   struct network_feedback_t {
     double packet_loss;       ///< Packet loss percentage (0-100)
@@ -47,6 +54,7 @@ namespace abr {
     double decode_fps;        ///< Client-side decoded FPS
     int dropped_frames;       ///< Number of dropped frames since last report
     int current_bitrate_kbps; ///< Client's view of current bitrate
+    std::optional<packet_sample_t> packets; ///< Absent for the legacy numeric protocol.
   };
 
   /// Server decision sent back to client
@@ -59,7 +67,7 @@ namespace abr {
   /// ABR capabilities reported to client
   struct capabilities_t {
     bool supported = true;
-    int version = 1;
+    int version = 2;
   };
 
   /// Recent feedback snapshot for LLM context window
@@ -156,11 +164,12 @@ namespace abr {
    * @return Bitrate adjustment action (new_bitrate_kbps == 0 means no change).
    */
   action_t
-  process_feedback(const std::string &client_name, const network_feedback_t &feedback);
+  process_feedback(const std::string &client_name, const network_feedback_t &feedback,
+                   std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
   /// Latest packet loss and dropped frame count a client reported through process_feedback().
   struct reported_loss_t {
-    double packet_loss = 0.0;  ///< Packet loss percentage (0-100), after sanitising
+    std::optional<double> packet_loss;  ///< Packet loss percentage (0-100), after sanitising
     int dropped_frames = 0;    ///< Dropped frames in the latest report
   };
 

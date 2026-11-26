@@ -9,6 +9,13 @@ const { VDD_PARTS } = await import('foundation-ui/settings/virtualDisplay.js')
 
 const where = (id) => SEARCH_INDEX.find((e) => e.id === id)?.params
 
+test('old display links to MAT settings open the audio output page', async () => {
+  const { parseSettingsHash: parseProductHash } = await import('../config/settingsData/index.js')
+  for (const key of ['mat_live', 'mat_source', 'mat_send_timeout_ms']) {
+    assert.deepEqual(parseProductHash(`#tab=display&sub=advanced&focus=${key}`), { tab: 'audio', sub: 'sound', focus: key })
+  }
+})
+
 test('DS1: the settings of the old 音频/视频 are on 显示与视频 or on 音频, each once, where the search finds them', () => {
   const at = {
     hdr_prep: ['display', 'hdr'], hdr_luminance_analysis: ['display', 'hdr'], vdd_vulkan_hdr_bridge: ['display', 'hdr'], variable_refresh_rate: ['display', 'output'], fps: ['display', 'modes'], resolutions: ['display', 'modes'],

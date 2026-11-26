@@ -15,7 +15,7 @@ provideSettingsData({ searchIndex: SEARCH_INDEX, labels: LABELS, aliases: ALIASE
 export { SEARCH_INDEX, LABELS, ALIASES }
 
 // MAT belongs to Audio output in this fork. The shared display tree still lists the switch under Advanced.
-const matKeys = ['mat_live', 'mat_source']
+const matKeys = ['mat_live', 'mat_source', 'mat_send_timeout_ms']
 export const homesOf = (key) => matKeys.includes(key) ? [] : sharedHomesOf(key)
 export const homeOf = (key) => homesOf(key)[0] || null
 const matMeta = {

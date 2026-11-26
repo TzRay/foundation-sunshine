@@ -181,7 +181,7 @@ Io(HANDLE pipe, void *buffer, DWORD size, bool write, DWORD timeout, std::functi
   return transfer.transfer(pipe, buffer, size, write, timeout, [&] { return interrupted || cancelled(); });
 }
 static PSECURITY_DESCRIPTOR
-PipeAcl(bool medium_integrity = false) {
+PipeAcl(bool medium_integrity = false, bool owner_only = false) {
   HANDLE token {};
   require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE, "Pipe token");
   DWORD size = 0;
@@ -192,7 +192,9 @@ PipeAcl(bool medium_integrity = false) {
   require(okay, "Pipe token user");
   LPWSTR sid {};
   require(ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(bytes.data())->User.Sid, &sid) != FALSE, "Pipe SID");
-  std::wstring acl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + std::wstring(sid) + L")";
+  std::wstring acl = L"D:P(A;;GA;;;SY)";
+  if (!owner_only) acl += L"(A;;GA;;;BA)";
+  acl += L"(A;;GA;;;" + std::wstring(sid) + L")";
   LocalFree(sid);
   if (medium_integrity) acl += L"S:(ML;;NW;;;ME)";
   PSECURITY_DESCRIPTOR result {};
@@ -200,8 +202,9 @@ PipeAcl(bool medium_integrity = false) {
   return result;
 }
 static void
-Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descriptor, std::function<void(bool)> route = {}) {
-  auto acl = PipeAcl();
+Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descriptor, std::function<void(bool)> route = {},
+      DWORD owner_pid = 0) {
+  auto acl = PipeAcl(owner_pid != 0, owner_pid != 0);
   SECURITY_ATTRIBUTES attributes { sizeof(attributes), acl, FALSE };
   try {
     while (!interrupted) {
@@ -274,7 +277,12 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
           lease_error = code;
           throw std::runtime_error("Live source lease connect");
         }
-        GetNamedPipeClientProcessId(pipe, &reader_pid);
+        stage = "reader_identity";
+        if (!GetNamedPipeClientProcessId(pipe, &reader_pid) && owner_pid) {
+          lease_error = GetLastError();
+          throw std::runtime_error("Identify MAT consuming process");
+        }
+        if (owner_pid && reader_pid != owner_pid) throw std::runtime_error("MAT consuming process differs from its owner");
         const auto unavailable = [&] {std::lock_guard lock(shared.mutex);return shared.failed||shared.ended; };
         char command[8];
         require(io(command, 8, false, 2000, unavailable), "Live source lease open");

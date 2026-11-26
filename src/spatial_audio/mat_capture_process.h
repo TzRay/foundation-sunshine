@@ -1,6 +1,7 @@
 #pragma once
 #include "encoded_audio_source.h"
 #include "mat_installation.h"
+#include "mat_capture_identity.h"
 #include "mat_desktop_endpoint.h"
 #include <atomic>
 #include <chrono>
@@ -51,6 +52,7 @@ namespace spatial_audio {
         DWORD code = 1;
         if (!GetExitCodeProcess(process, &code))
           error = "MAT capture exit status unavailable (Windows error " + std::to_string(GetLastError()) + ").";
+        else if (code == 8) error = "MAT capture must run under the host Windows account and session.";
         else if (code == 4) error = "MAT cannot identify a single Windows audio engine on this setup.";
         else if (code == 3) error = "This Windows audio engine or Dolby Access version is not supported for MAT.";
         else error = "MAT capture stopped (code " + std::to_string(code) + ").";
@@ -156,7 +158,13 @@ namespace spatial_audio {
         LocalFree(acl);
         if (!state->stop || error == ERROR_ALREADY_EXISTS) throw std::runtime_error("MAT stop event creation failed.");
         if (!state->objects_active) throw std::runtime_error("MAT audio source status event failed.");
-        state->desktop = std::make_shared<MatDesktopEndpoint>(event, true);
+        const auto endpoint_acl = mat_endpoint_sddl(mat_capture_identity(GetCurrentProcess()));
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(endpoint_acl.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
+          throw std::system_error(GetLastError(), std::system_category(), "Set MAT endpoint permissions");
+        struct Free { PSECURITY_DESCRIPTOR sd; ~Free() { LocalFree(sd); } } free_descriptor {descriptor};
+        SECURITY_ATTRIBUTES endpoint_attributes {sizeof(endpoint_attributes), descriptor, FALSE};
+        state->desktop = std::make_shared<MatDesktopEndpoint>(event, true, &endpoint_attributes);
         std::wstring args = L"--automatic " + std::to_wstring(GetCurrentProcessId()) + L" " +
                                   std::to_wstring(native_mat_guard::created(GetCurrentProcess())) + L" " + event + L" " + user;
         args += L" session-endpoint";
@@ -168,7 +176,15 @@ namespace spatial_audio {
           DWORD size = 0;
           bool elevated = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
                           GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) && elevation.TokenIsElevated;
+          TOKEN_ELEVATION_TYPE type {};
+          bool same_account_uac = token && GetTokenInformation(token, TokenElevationType, &type, sizeof(type), &size) &&
+                                  type == TokenElevationTypeLimited;
           if (token) CloseHandle(token);
+          if (!elevated && !same_account_uac) {
+            std::lock_guard lock(state->mutex);
+            state->error = "MAT capture requires the Sunshine service or elevation of the same Windows account.";
+            return;
+          }
           HANDLE process = nullptr;
           DWORD error = ERROR_SUCCESS;
           if (elevated) {

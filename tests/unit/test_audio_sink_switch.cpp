@@ -256,3 +256,12 @@ TEST(AudioSinkSwitch, UserLeaseChangesPolicyWithoutReformattingOrReplacingTheOwn
   apply(kHostSink, false);
   EXPECT_FALSE(route);
 }
+
+TEST(AudioSinkSwitch, SimultaneousHostAndKeepChangesUpdateSharedTarget) {
+  using audio_sink_switch::session_update;
+  const auto same = [](bool) { return std::string_view("selected"); };
+  const auto different = [](bool host) { return host ? std::string_view("host") : std::string_view("virtual"); };
+  EXPECT_EQ(audio_sink_switch::classify_session_update(false, true, false, true, same), session_update::policy);
+  EXPECT_EQ(audio_sink_switch::classify_session_update(false, true, true, false, different), session_update::target);
+  EXPECT_EQ(audio_sink_switch::classify_session_update(true, false, true, true, same), session_update::unchanged);
+}

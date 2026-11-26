@@ -123,7 +123,7 @@ namespace audio_route {
     void save(const BedRouteState &record) const {
       if (!record.owner.pid && !record.pending.pid) {
         auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, L"Lease");
-        if (result != ERROR_FILE_NOT_FOUND) check(result, "Release audio route lease");
+        if (result != ERROR_FILE_NOT_FOUND && result != ERROR_PATH_NOT_FOUND) check(result, "Release audio route lease");
         return;
       }
       const auto data = encode(record);

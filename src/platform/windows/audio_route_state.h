@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <exception>
 #include <string>
+#include <stdexcept>
 #include <utility>
 
 namespace audio_route {
@@ -28,22 +29,31 @@ namespace audio_route {
     bool owns(size_t role, const std::wstring &device) const {
       return owner.pid && !original[role].empty() && !device.empty() && (device == endpoint || device == transitioning_from[role]);
     }
-    template<class Read, class Write, class Save>
-    void rollback(Read read, Write write, Save save) {
-      if (!pending.pid) return;
+    template<class Read, class Write, class Save, class Failed>
+    bool rollback(Read read, Write write, Save save, Failed failed) {
+      if (!pending.pid) return true;
+      bool okay = true;
       for (size_t role = 0; role < before.size(); ++role) {
-        if (!before[role].empty() && before[role] != target && read(role) == target)
-          write(role, before[role]);
+        try {
+          if (!before[role].empty() && before[role] != target && read(role) == target)
+            write(role, before[role]);
+          before[role].clear();
+        } catch (const std::exception &e) {
+          okay = false;
+          failed(role, e.what());
+        }
       }
-      pending = {};
-      target.clear();
-      before = {};
+      if (okay) {
+        pending = {};
+        target.clear();
+      }
       save(*this);
+      return okay;
     }
 
-    template<class Read, class Write, class Save>
-    void take(RouteOwner next_owner, const std::wstring &selected, Read read, Write write, Save save) {
-      rollback(read, write, save);
+    template<class Read, class Write, class Save, class Failed>
+    void take(RouteOwner next_owner, const std::wstring &selected, Read read, Write write, Save save, Failed failed) {
+      if (!rollback(read, write, save, failed)) throw std::runtime_error("Previous audio route handoff still needs rollback");
       if (owner == next_owner) return;
       BedRouteState next {};
       next.owner = next_owner;
@@ -66,7 +76,7 @@ namespace audio_route {
         }
         save(next);
       } catch (...) {
-        rollback(read, write, save);
+        rollback(read, write, save, failed);
         throw;
       }
       *this = std::move(next);
@@ -75,16 +85,23 @@ namespace audio_route {
     template<class Read, class Write>
     void enforce(RouteOwner requesting, Read read, Write write) const {
       if (owner != requesting || pending.pid) return;
-      for (size_t role = 0; role < original.size(); ++role)
-        if (read(role) != endpoint) write(role, endpoint);
+      std::exception_ptr first_failure;
+      for (size_t role = 0; role < original.size(); ++role) {
+        try {
+          if (read(role) != endpoint) write(role, endpoint);
+        } catch (const std::exception &) {
+          if (!first_failure) first_failure = std::current_exception();
+        }
+      }
+      if (first_failure) std::rethrow_exception(first_failure);
     }
 
     template<class Read, class Write, class Save, class Failed>
     bool release(RouteOwner ending, Read read, Write write, Save save, Failed failed) {
-      rollback(read, write, save);
-      if (!owner.pid || owner != ending) return true;
-      bool okay = true;
+      bool okay = rollback(read, write, save, failed);
+      if (!owner.pid || owner != ending) return okay;
       for (size_t role = 0; role < original.size(); ++role) {
+        if (pending.pid && !before[role].empty()) continue; // This role still belongs to the interrupted handoff.
         try {
           if (!original[role].empty()) {
             const auto current = read(role);

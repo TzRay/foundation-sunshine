@@ -1335,18 +1335,24 @@ namespace platf::audio {
 
 #ifdef SUNSHINE_USER_AUDIO_ROUTE
     // Pick one backend for this audio control's whole lifetime, including cleanup.
-    const bool use_route_helper = spatial_audio::MatDesktopRoute::available();
+    bool route_backend_selected = false;
+    std::optional<audio_route::Handle> route_user;
     std::unique_ptr<spatial_audio::MatDesktopRoute> route;
     std::string route_sink;
     std::optional<bool> apply_session_sink(const std::string &host, const std::string &target, bool keep, bool &restore) override {
-      if (!use_route_helper) return std::nullopt;
       std::lock_guard lock {assigned_sink_mutex};
       try {
+        if (!route_backend_selected) {
+          route_user = audio_route::session_helper_user(spatial_audio::MatDesktopRoute::available(), platf::is_running_as_system(),
+            [](bool &no_user) { return platf::retrieve_users_token(false, no_user); });
+          route_backend_selected = true;
+        }
+        if (!route_user) return std::nullopt;
         audio_sink_switch::apply_user_route(route, route_sink, host, target, keep, [&](const auto &sink, bool enforce) {
           auto id = set_format(sink);
           if (!id) throw std::runtime_error("Cannot set the selected audio endpoint format");
           auto next = std::make_unique<spatial_audio::MatDesktopRoute>();
-          next->acquire(to_utf8(*id), std::chrono::steady_clock::now() + std::chrono::seconds(5), {}, enforce);
+          next->acquire_as(*route_user, to_utf8(*id), std::chrono::steady_clock::now() + std::chrono::seconds(5), {}, enforce);
           return next;
         });
         restore = bool(route);
@@ -1370,7 +1376,7 @@ namespace platf::audio {
       std::lock_guard lock { assigned_sink_mutex };
 
 #ifdef SUNSHINE_USER_AUDIO_ROUTE
-      if (use_route_helper) {
+      if (route_user) {
         route.reset();
         route_sink.clear();
         return true;
@@ -1419,6 +1425,9 @@ namespace platf::audio {
     bool
     has_assigned_sink() override {
       std::lock_guard lock { assigned_sink_mutex };
+#ifdef SUNSHINE_USER_AUDIO_ROUTE
+      if (route_user) return bool(route);
+#endif
       return !assigned_sink.empty();
     }
 

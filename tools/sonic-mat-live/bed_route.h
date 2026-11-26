@@ -61,7 +61,7 @@ namespace sonic_live {
       try {
         state.take(owner_, endpoint_, [&](size_t role) { return current(ERole(role)); },
           [&](size_t role, const auto &id) { bed_hr(policy_->SetDefaultEndpoint(id.c_str(), ERole(role)), "BED_ROUTE_SELECT"); },
-          [&](const auto &record) { journal.save(record); });
+          [&](const auto &record) { journal.save(record); }, rollback_error);
       } catch (...) {
         // take() rolled the partial handoff back. An already-ended old owner
         // cannot perform the final release when the new selection fails.
@@ -76,12 +76,19 @@ namespace sonic_live {
       // Defaults are normally stable. Re-read under the lock before a write so
       // a stale helper cannot fight a newer lease.
       for (int role = 0; role < 3; ++role) {
-        if (current(ERole(role)) == endpoint_) continue;
+        try {
+          if (current(ERole(role)) == endpoint_) continue;
+        } catch (const std::exception &) {
+          // Re-read under the owner lock; the other two roles still need enforcement.
+        }
         audio_route::BedRouteJournal journal;
         journal.load().enforce(owner_, [&](size_t r) { return current(ERole(r)); },
           [&](size_t r, const auto &id) { bed_hr(policy_->SetDefaultEndpoint(id.c_str(), ERole(r)), "BED_ROUTE_KEEP"); });
         break;
       }
+    }
+    static void rollback_error(size_t role, const char *error) {
+      fprintf(stderr, "BED_ROUTE_ROLLBACK_FAILED role=%zu %s\n", role, error);
     }
     bool release_locked(audio_route::BedRouteJournal &journal, audio_route::BedRouteState &state, audio_route::RouteOwner ending) {
       return state.release(ending, [&](size_t r) { return current(ERole(r)); },
@@ -110,17 +117,49 @@ namespace sonic_live {
       BedRoute route;
       audio_route::BedRouteJournal journal;
       auto state = journal.load();
-      if (verified.pid && (verified != state.owner || state.pending.pid)) return 0;
-      state.rollback([&](size_t r) { return route.current(ERole(r)); },
+      if (verified.pid && (verified != state.owner || state.pending.pid))
+        return state.owner.pid || state.pending.pid ? audio_route::owner_denied_exit : 0;
+      const bool rolled_back = state.rollback([&](size_t r) { return route.current(ERole(r)); },
         [&](size_t r, const auto &id) { bed_hr(route.policy_->SetDefaultEndpoint(id.c_str(), ERole(r)), "BED_ROUTE_ROLLBACK"); },
-        [&](const auto &record) { journal.save(record); });
-      if (!state.owner.pid) return 0;
+        [&](const auto &record) { journal.save(record); }, rollback_error);
+      if (!state.owner.pid) return rolled_back ? 0 : 1;
       const auto status = journal.status(state.owner);
-      if (status == audio_route::OwnerStatus::live) return 0;
+      if (status == audio_route::OwnerStatus::live) return rolled_back ? 0 : 1;
       if (status == audio_route::OwnerStatus::denied && !verified.pid) return audio_route::owner_denied_exit;
       return route.release_locked(journal, state, state.owner) ? 0 : 1;
     }
   };
+
+  template<class Route>
+  void maintain_route_lease(Route &route, HANDLE pipe, bool keep_default) {
+    bool reported = false;
+    const auto enforce = [&] {
+      try {
+        route.enforce();
+        reported = false;
+      } catch (const std::exception &e) {
+        if (!reported) fprintf(stderr, "BED_ROUTE_KEEP_RETRY %s\n", e.what());
+        reported = true;
+      }
+    };
+    char ready = 1;
+    DWORD count = 0;
+    if (WriteFile(pipe, &ready, 1, &count, nullptr) && count == 1)
+      while (true) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) break;
+        if (available) {
+          char mode = 0;
+          if (!ReadFile(pipe, &mode, 1, &count, nullptr) || count != 1 || (mode != 'K' && mode != 'U')) break;
+          keep_default = mode == 'K';
+          if (keep_default) enforce();
+          if (!WriteFile(pipe, &mode, 1, &count, nullptr) || count != 1) break;
+          continue;
+        }
+        if (keep_default) enforce();
+        Sleep(100);
+      }
+  }
 
   inline int desktop_audio_route(const wchar_t *endpoint, const wchar_t *lifetime, bool keep_default = false) {
     if (std::wstring_view(lifetime).starts_with(LR"(\\.\pipe\SunshineMatDesktop-)")) {
@@ -130,23 +169,7 @@ namespace sonic_live {
       try {
         BedRoute route(endpoint);
         route.start([&] { return PeekNamedPipe(pipe, nullptr, 0, nullptr, nullptr, nullptr) != FALSE; });
-        char ready = 1;
-        DWORD count = 0;
-        if (WriteFile(pipe, &ready, 1, &count, nullptr) && count == 1)
-          while (true) {
-            DWORD available = 0;
-            if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) break;
-            if (available) {
-              char mode = 0;
-              if (!ReadFile(pipe, &mode, 1, &count, nullptr) || count != 1 || (mode != 'K' && mode != 'U')) break;
-              keep_default = mode == 'K';
-              if (keep_default) route.enforce();
-              if (!WriteFile(pipe, &mode, 1, &count, nullptr) || count != 1) break;
-              continue;
-            }
-            if (keep_default) route.enforce();
-            Sleep(100);
-          }
+        maintain_route_lease(route, pipe, keep_default);
         return route.restore() ? 0 : 1;
       } catch (const std::exception &e) {
         fprintf(stderr, "MAT desktop audio route failed: %s\n", e.what());

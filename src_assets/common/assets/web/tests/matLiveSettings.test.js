@@ -118,7 +118,10 @@ test('streaming details retain the confirmed endpoint and the first delivery fai
   await state.refresh()
   assert.deepEqual(state.status.value, response)
   assert.equal(matLiveFailureStage(state.status.value), 'source_delivery')
+  assert.equal(matLiveFailureStage({ first_error_stage: 'pipe_connect' }), 'pipe_connect')
+  assert.equal(matLiveFailureStage({ first_error_stage: 'pipe_handshake' }), 'pipe_handshake')
   assert.equal(matLiveFailureStage({ first_error_stage: 'credit' }), 'send_queue')
+  assert.equal(matLiveFailureStage({ first_error_stage: 'credit', recent_error_stage: 'pipe_owner' }, 'recent_error_stage'), 'source_process')
   assert.equal(matLiveFailureStage({ first_error_stage: 'pacing' }), 'send_schedule')
   assert.equal(matLiveFailureStage({ first_error_stage: 'send-queue' }), 'send_queue')
   assert.equal(matLiveFailureStage({ first_error_stage: 'pipe_restart' }), 'audio_recovery')
@@ -129,7 +132,9 @@ test('streaming details retain the confirmed endpoint and the first delivery fai
 test('MAT advice uses the selected endpoint and confirmed capture, including stale device IDs', () => {
   const steam = { id: 'steam', state: 'active', virtual: 'steam_streaming', maxDynamicObjects: 128 }
   assert.equal(matSourceAdvice([steam], 'missing', null, 'objects', 'steam').device, steam)
-  assert.equal(matSourceAdvice([steam], 'missing', null, 'native', 'steam').steamDesktop, false)
+  assert.equal(matSourceAdvice([steam], 'missing', null, 'native', 'steam').device, null)
+  const headphones = { id: 'phones', state: 'active', name: 'Headphones' }
+  assert.equal(matSourceAdvice([steam, headphones], '', null, 'objects', 'phones').device, headphones)
   const { render } = normalizeAudioDevices({ render: [
     { id: 'hdmi', name: 'Monitor', max_dynamic_objects: 20 },
     { id: 'steam', name: 'Steam', channels: 6, sample_rate: 48000, bed_compatible: true, max_dynamic_objects: 0 },

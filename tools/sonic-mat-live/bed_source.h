@@ -14,9 +14,12 @@ namespace sonic_live {
   inline void
   bed_hr(HRESULT hr, const char *operation) {
     if (FAILED(hr)) {
-      fprintf(stderr, "BED_WASAPI operation=%s HRESULT=0x%08x\n", operation, unsigned(hr));
-      if (hr == AUDCLNT_E_DEVICE_INVALIDATED) throw BedDeviceInvalidated(operation);
-      throw std::runtime_error(operation);
+      char code[11];
+      std::snprintf(code, sizeof(code), "0x%08x", static_cast<unsigned>(hr));
+      fprintf(stderr, "BED_WASAPI operation=%s HRESULT=%s\n", operation, code);
+      const auto reason = std::string(operation) + " (HRESULT " + code + ")";
+      if (hr == AUDCLNT_E_DEVICE_INVALIDATED) throw BedDeviceInvalidated(reason);
+      throw std::runtime_error(reason);
     }
   }
   struct BedBlock {
@@ -46,6 +49,7 @@ namespace sonic_live {
     uint32_t channels_ = 0, mask_ = 0, render_capacity_ = 0;
     bool capture_started_ = false, render_started_ = false, seen_packet_ = false;
     uint64_t last_device_ = 0, last_timestamp_ = 0, source_frames_ = 0;
+    uint32_t last_packet_frames_ = 0;
     uint64_t queued_frames_ = 0, clipped_ = 0, packets_ = 0, silent_frames_ = 0;
     struct Packet {
       std::vector<float> pcm;
@@ -120,6 +124,7 @@ namespace sonic_live {
         release.reader = nullptr;
         last_device_ = position;
         last_timestamp_ = timestamp;
+        last_packet_frames_ = frames;
         seen_packet_ = true;
         queued_frames_ += frames;
         ++packets_;
@@ -208,6 +213,10 @@ namespace sonic_live {
     silent_frames() const { return silent_frames_; }
     uint64_t
     buffered_frames() const { return queued_frames_; }
+    int64_t
+    captured_until_qpc() const {
+      return seen_packet_ ? qpc_ticks(last_timestamp_) + int64_t(last_packet_frames_) * receiver::hz() / 48000 : 0;
+    }
     bool
     next(BedBlock &block, DWORD wait_ms = 20) {
       if (!capture_started_) throw std::runtime_error("BED_SOURCE_NOT_RUNNING");

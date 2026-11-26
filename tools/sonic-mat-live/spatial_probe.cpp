@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include "../../src/spatial_audio/object_input_protocol.h"
 #include "mat_endpoint.h"
+#include "spatial_probe_input.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -152,7 +153,10 @@ AccessAudit() {
 }
 
 static void
-Emit(IMMDevice *dev, double seconds, unsigned objectCount, unsigned variant, bool bed714) {
+Emit(IMMDevice *dev, double seconds, unsigned objectCount, unsigned variant, bool bed714,
+     const std::wstring &verifyInput, bool rendererOnly) {
+  std::unique_ptr<SpatialProbeInput> verifier;
+  if (!verifyInput.empty()) verifier = std::make_unique<SpatialProbeInput>(dev, verifyInput, rendererOnly);
   ComPtr<ISpatialAudioClient> client;
   Check(dev->Activate(__uuidof(ISpatialAudioClient), CLSCTX_ALL, nullptr, &client), "ActivateSpatialClient");
   constexpr auto bedMask = AudioObjectType_FrontLeft | AudioObjectType_FrontRight | AudioObjectType_FrontCenter | AudioObjectType_LowFrequency |
@@ -200,6 +204,7 @@ Emit(IMMDevice *dev, double seconds, unsigned objectCount, unsigned variant, boo
     if (WaitForSingleObject(event, 1000) != WAIT_OBJECT_0) throw std::runtime_error("Audio event timeout");
     UINT32 available = 0, frames = 0;
     Check(stream->BeginUpdatingAudioObjects(&available, &frames), "BeginUpdating");
+    const auto first = verifier ? receiver::qpc() : 0;
     double t = static_cast<double>(total) / rate;
     for (unsigned i = 0; i < totalObjects; ++i) {
       auto &object = objects[i];
@@ -228,11 +233,14 @@ Emit(IMMDevice *dev, double seconds, unsigned objectCount, unsigned variant, boo
       // The first GetBuffer can initialize/reset cached properties.
       // Apply this packet's final position/volume after that initialization.
       if (!isStatic) Check(object->SetPosition(x, y, z), "SetPosition");
-      Check(object->SetVolume(isStatic ? 0.10f : (dynamicIndex ? 0.07f : 0.10f)), "SetVolume");
+      const auto volume = isStatic ? 0.10f : (dynamicIndex ? 0.07f : 0.10f);
+      Check(object->SetVolume(volume), "SetVolume");
+      if (verifier) verifier->object(i, samples, frames, {x, y, z}, volume);
       if (total + frames >= static_cast<unsigned long long>(seconds * rate))
         Check(object->SetEndOfStream(frames), "SetEndOfStream");
     }
     Check(stream->EndUpdatingAudioObjects(), "EndUpdating");
+    if (verifier) verifier->end_period(first, rate);
     total += frames;
     ++blocks;
   }
@@ -246,7 +254,8 @@ Emit(IMMDevice *dev, double seconds, unsigned objectCount, unsigned variant, boo
   printf("EMITTER PID=%lu variant=%u objects=%u bedChannels=%u dynamicObjects=%u blocks=%u framesPerObject=%llu rate=%u duration=%.3f\n",
     GetCurrentProcessId(), variant, totalObjects, bedCount, objectCount, blocks, total, rate, static_cast<double>(total) / rate);
   for (unsigned i = 0; i < totalObjects; ++i) printf("SOURCE_DIGEST lane=%u type=0x%x frames=%llu calls=%u fnv64=%016llx\n", i, i < bedCount ? 1u << (i + 1) : 1u, total, blocks, digests[i]);
-  AccessAudit();
+  if (verifier) verifier->finish();
+  else AccessAudit();
 }
 
 static void
@@ -297,6 +306,8 @@ wmain(int argc, wchar_t **argv) {
   bool sessions = false;
   std::wstring endpoint;
   std::wstring gateName;
+  std::wstring verifyInput;
+  bool rendererOnly = false;
   for (int i = 1; i < argc; ++i) {
     std::wstring a = argv[i];
     if (a == L"--dev" && i + 1 < argc)
@@ -317,6 +328,10 @@ wmain(int argc, wchar_t **argv) {
       sessions = true;
     else if (a == L"--endpoint" && i + 1 < argc)
       endpoint = argv[++i];
+    else if ((a == L"--verify-input" || a == L"--verify-renderer-input") && i + 1 < argc && verifyInput.empty()) {
+      rendererOnly = a == L"--verify-renderer-input";
+      verifyInput = argv[++i];
+    }
     else if (a == L"--objects" && i + 1 < argc)
       objectCount = _wtoi(argv[++i]);
     else if (a == L"--variant" && i + 1 < argc)
@@ -356,11 +371,12 @@ wmain(int argc, wchar_t **argv) {
       }
       if (device == -1) throw std::runtime_error("Explicit endpoint is not active; no reselection");
     }
+    if (!verifyInput.empty() && (!emit || bed714 || objectCount != 2 || endpoint.empty())) return 2;
     if (emit) {
       if (device < 0 || device >= static_cast<int>(devices.size())) return 2;
       if ((!bed714 && objectCount < 1) || objectCount > 2) return 2;
       if (variant > 1) return 2;
-      Emit(devices[device].Get(), seconds, objectCount, variant, bed714);
+      Emit(devices[device].Get(), seconds, objectCount, variant, bed714, verifyInput, rendererOnly);
     }
     else if (sessions) {
       Sessions(devices);

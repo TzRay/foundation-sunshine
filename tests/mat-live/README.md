@@ -71,8 +71,11 @@ certificates, config and ports, checks pairing/start/stop, and never attaches a
 native source. Pass explicit `--host-build` and `--client-build` directories.
 `--ui-preflight` additionally checks the MAT switch, retirement of manual source
 parameters and read-only status polling against a pending exclusive auto pipe.
-The isolated copy omits installed capture binaries: enabling MAT reports the
-installation error without elevation or capture. No publisher is started.
+The isolated copy omits installed capture binaries. The MAT status page reports
+the missing encoder. Saving the settings leaves the active mode in effect.
+An ordinary DESCRIBE offers the usual audio capabilities, and a MAT request also
+receives the missing-encoder reason for the client's auto/strict selection.
+Holding the fixture's pipe instance exercises the temporary 503 response.
 `--ticket-preflight` instead holds two overlapping incomplete RTSP connections
 past the original launch deadline, then checks asynchronous expiry after the last
 claim closes. It disables audio and never sends ANNOUNCE/PLAY; no media starts.

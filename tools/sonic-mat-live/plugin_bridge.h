@@ -20,7 +20,7 @@ namespace sonic_live {
     outputOnlyPasses() const { return outputOnlyPasses_; }
     template <class Emit>
     void
-    push(const q4::Quantum &quantum, int64_t first, int64_t last, uint32_t rate, Emit emit) {
+    push(const q4::Quantum &quantum, int64_t first, int64_t last, uint32_t rate, Emit emit, bool log_details = true) {
       check(quantum.fullSpanLayoutReady && quantum.frames == 480 && rate == 48000, "Plugin source layout/rate unsupported");
       if (!domain_ && !quantum.objects.empty()) domain_ = quantum.domain;
       if (!domain_) return;
@@ -71,6 +71,7 @@ namespace sonic_live {
         bridge_.push(*pass, emit);
       }
       catch (...) {
+        if (!log_details) throw;
         fprintf(stderr, "PLUGIN_REJECT domain=%llu sourcePass=%llu frames=%u objects=%zu firstQpc=%lld lastQpc=%lld\n", quantum.domain, quantum.pass, quantum.frames, quantum.objects.size(), first, last);
         for (const auto &object : quantum.objects) fprintf(stderr, "PLUGIN_REJECT_OBJECT generation=%llu id=%u type=%u flags=0x%x frames=%u offset=%u positionState=%u volumeKnown=%u\n", object.state.generation, object.state.audio.objectId, object.state.audio.type, object.source.properties, object.source.audio.frames, object.offset, object.state.positionState, object.state.volumeKnown);
         throw;

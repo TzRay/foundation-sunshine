@@ -5,6 +5,7 @@ No installed host is modified.
 Native MAT mode needs explicit authorization; Android Opus mode never attaches.
 """
 import argparse
+import base64
 import ctypes
 import hashlib
 import json
@@ -168,10 +169,7 @@ def main():
     identity = str(uuid.uuid4())
     save(out / "state.json", {"root": {"uniqueid": str(uuid.uuid4()), "named_devices": [
         {"name": "Native live MAT RTSP acceptance", "uuid": identity, "cert": client_pem}]}})
-    salt = uuid.uuid4().hex[:16]
     password = uuid.uuid4().hex
-    save(out / "creds.json", {"username": "mat-live-local", "salt": salt,
-                              "password": hashlib.sha256((password + salt).encode()).hexdigest()})
     save(out / "apps.json", {"env": {}, "apps": [{"name": "Live desktop", "cmd": "",
           "image-path": "desktop.png", "exclude-global-prep-cmd": "true"}]})
     identifier = uuid.uuid4().hex
@@ -208,6 +206,14 @@ def main():
         if key.upper() == "PROGRAMDATA":
             del env[key]
     env["PATH"] = "C:/msys64/ucrt64/bin;" + env.get("PATH", "")
+    # Exercise the isolated host's own credential format; do not reuse the installed account.
+    with (out / "setup.log").open("wb") as setup:
+        created = subprocess.run([str(portable / "sunshine.exe"), str(out / "sunshine.conf"),
+                                  "--creds", "mat-live-local", password],
+                                 cwd=portable, env=env, stdout=setup, stderr=subprocess.STDOUT,
+                                 timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+    if created.returncode or not (out / "creds.json").is_file():
+        raise RuntimeError("Isolated account setup failed")
     context = ssl.create_default_context(cafile=str(out / "server.pem"))
     context.check_hostname = False
     context.load_cert_chain(str(out / "client.pem"), str(out / "client.key"))
@@ -282,7 +288,9 @@ def main():
                 result["ticketExpiry"] = verify_ticket_expiry(request, apps.findtext("App/ID"), out / "host.log")
             if args.ui_preflight:
                 from ui_preflight import verify_ui
-                result["uiStatus"] = verify_ui(opener, args.port, config, out / "sunshine.conf", request, apps.findtext("App/ID"))
+                basic = base64.b64encode(f"mat-live-local:{password}".encode()).decode()
+                result["uiStatus"] = verify_ui(opener, args.port, config, out / "sunshine.conf",
+                                               "Basic " + basic, request, apps.findtext("App/ID"))
             result["passed"] = True
             return
         if android:

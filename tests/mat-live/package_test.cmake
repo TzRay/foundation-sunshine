@@ -1,5 +1,13 @@
 # Staging only: never installs into Program Files or launches capture.
 function(verify_runtime runtime)
+    if (NOT EXISTS "${runtime}/verify-install.ps1")
+        message(FATAL_ERROR "Installed MAT version checker missing")
+    endif ()
+    file(SHA256 "${BUILD}/sunshine-audio-route.exe" route_build)
+    file(SHA256 "${runtime}/sunshine-audio-route.exe" route_installed)
+    if (NOT route_build STREQUAL route_installed)
+        message(FATAL_ERROR "Installed audio route helper differs from the build")
+    endif ()
     file(SHA256 "${BUILD}/sunshine-plugin-mat-capture.exe" expected)
     file(SHA256 "${runtime}/sunshine-plugin-mat-capture.exe" actual)
     if (NOT expected STREQUAL actual OR NOT EXISTS "${runtime}/LICENSE.MinHook.txt")

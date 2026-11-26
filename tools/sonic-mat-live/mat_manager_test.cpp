@@ -1,9 +1,11 @@
 // Default: own-process tests, no installed task/audio engine/endpoint touched.
 // --request-installed explicitly exercises the production control handshake.
 #include "../../src/spatial_audio/mat_manager_control.h"
+#include "../../src/spatial_audio/mat_applied_config.h"
 #include "mat_manager_policy.h"
 #include "managed_capture.h"
 #include <iostream>
+#include <fstream>
 #include <thread>
 
 using Clock = std::chrono::steady_clock;
@@ -33,6 +35,29 @@ static void policy() {
   check(action.stop_child && !action.reset_failure, "Disabled MAT or absent host must stop capture even on demand");
   action = sonic_live::mat_manager_action(L"", old, false, true);
   check(!action.stop_child && action.reset_failure, "Cold capture must start");
+}
+
+static void applied_settings() {
+  using spatial_audio::MatConfigPublication;
+  const auto pid = GetCurrentProcessId();
+  const auto file = std::filesystem::temp_directory_path() / ("sunshine-mat-test-" + std::to_string(pid) + ".conf");
+  struct Cleanup {
+    std::filesystem::path file;
+    ~Cleanup() { std::error_code ignored; std::filesystem::remove(file, ignored); }
+  } cleanup {file};
+  {
+    MatConfigPublication host;
+    host.publish(file, pid, 1, {true, "bed", "Headphones #2"});
+    std::ofstream(file) << "mat_source = objects\naudio_sink = Steam\n";
+    const auto active = host.read(file, pid, 1);
+    check(active && active->enabled && active->mode == "bed" && active->sink == "Headphones #2",
+      "Pending save changed current MAT settings");
+    check(!host.read(file, pid, 2), "Different host incarnation inherited pending settings");
+  }
+  check(!MatConfigPublication::read(file, pid, 1), "Stopped host still publishes settings");
+  MatConfigPublication applied;
+  applied.publish(file, pid, 2, {true, "objects", "Steam"});
+  check(applied.read(file, pid, 2)->mode == "objects", "New host failed to publish applied settings");
 }
 
 static void managed_source_changes() {
@@ -161,6 +186,7 @@ int main(int argc, char **argv) {
     }
     check(argc == 1, "Unexpected test option");
     policy();
+    applied_settings();
     managed_source_changes();
     events();
     std::cout << "PASS host restart/PID reuse, failed/healthy/disabled demand, task startup, acknowledgement and timeouts; nativeCapture=0\n";

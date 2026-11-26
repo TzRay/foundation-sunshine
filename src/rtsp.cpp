@@ -49,6 +49,7 @@ extern "C" {
 #include "pyrowave/runtime.h"
 #include "rtsp.h"
 #include "spatial_transport/mat_live_session.h"
+#include "spatial_audio/mat_source_control.h"
 #include "src/log_text.h"
 #include "stream.h"
 #include "streaming/audio_budget.h"
@@ -779,22 +780,36 @@ namespace rtsp_stream {
       if ("DESCRIBE"sv == req->message.request.command && mat_request_count(req) == 1 &&
           config::audio.mat_live && !session.mat_live && config::audio.stream && !session.control_only) {
         const auto deadline = std::chrono::steady_clock::now() + 12s;
-        const auto prepare = [deadline](const std::function<bool()> &cancelled) {
+        const auto prepare = [deadline, mode = config::audio.mat_source, speaker = config::audio.sink,
+          virtual_speaker = config::audio.virtual_sink, play_on_host = session.host_audio || config::audio.host_audio]
+          (const std::function<bool()> &cancelled) {
 #ifdef _WIN32
-          spatial_audio::require(!spatial_audio::NativeMatPipeSource::busy(spatial_audio::mat_auto_pipe), "MAT source already leased");
-          if (config::audio.mat_source != "objects") spatial_audio::request_mat_manager(deadline, cancelled);
+          auto capture = spatial_audio::prepare_mat_source(mode, speaker, virtual_speaker, play_on_host, deadline, cancelled);
 #endif
-          return spatial_transport::prepare_live(spatial_audio::mat_auto_pipe, {}, true, deadline, cancelled);
+          auto live = spatial_transport::prepare_live(spatial_audio::mat_auto_pipe, {}, true, deadline, cancelled);
+#ifdef _WIN32
+          if (live) {
+            capture->verify(static_cast<const spatial_audio::NativeMatPipeSource &>(*live->source));
+            live->capture = std::move(capture);
+          }
+#endif
+          return live;
         };
         const auto valid = [this](const socket_t &peer) { return _launch_sessions.claimed(peer.session); };
-        const auto reply = [this](socket_t &peer, msg_t &request, std::shared_ptr<spatial_transport::LiveSession> live, const char *error) {
+        const auto reply = [this](socket_t &peer, msg_t &request, std::shared_ptr<spatial_transport::LiveSession> live, const char *error, spatial_audio::MatEncoderFailure failure) {
+          auto &launch = *peer.session;
+          launch.mat_unavailable_reason = static_cast<int>(failure);
           if (!live) {
-            spatial_audio::mat_live_status.failed(error);
+            spatial_audio::mat_live_status.failed(error, "prepare");
             BOOST_LOG(warning) << "Requested MAT is unavailable: " << error;
+            if (failure != spatial_audio::MatEncoderFailure::none) {
+              try { cmd_describe(this, peer.sock, launch, std::move(request)); }
+              catch (const boost::system::system_error &e) { BOOST_LOG(debug) << "MAT DESCRIBE peer disconnected: " << e.what(); }
+              return;
+            }
             mat_unavailable(peer, request);
             return;
           }
-          auto &launch = *peer.session;
           launch.mat_live = std::move(live);
           launch.mat_live_described = true;
           auto release = util::fail_guard([&] {
@@ -1379,6 +1394,8 @@ namespace rtsp_stream {
       return false;
     }
     if (live_requests == 1 && session.mat_live) ss << spatial_transport::describe_live(*session.mat_live);
+    if (live_requests == 1 && !session.mat_live && session.mat_unavailable_reason)
+      ss << "a=x-ss-audio.mat-unavailable:" << session.mat_unavailable_reason << "\r\n";
 
     ss << "a=x-ss-general.encryptionSupported:" << encryption_flags_supported << std::endl;
     ss << "a=x-ss-video[0].fecControlVersion:1" << std::endl;

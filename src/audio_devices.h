@@ -93,6 +93,12 @@ namespace audio_devices {
   bool
   is_virtual_output_kind(std::string_view kind);
 
+  /// Resolve the endpoint used by this audio session, using the same virtual-speaker policy as PCM.
+  struct session_render_route_t { std::string endpoint; bool switch_default; };
+  session_render_route_t
+  session_render_route(const std::vector<endpoint_t> &devices, const std::string &speaker,
+                       const std::string &virtual_speaker, bool play_on_host);
+
   /**
    * @brief Whether the endpoint is the VB-CABLE the microphone backend uses.
    *

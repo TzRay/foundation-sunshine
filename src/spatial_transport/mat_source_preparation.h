@@ -12,7 +12,8 @@ namespace spatial_transport {
     using Clock = std::chrono::steady_clock;
     using Live = std::shared_ptr<LiveSession>;
     using Valid = std::function<bool(const Socket &)>;
-    using Reply = std::function<void(Socket &, Request &, Live, const char *)>;
+    using Failure = spatial_audio::MatEncoderFailure;
+    using Reply = std::function<void(Socket &, Request &, Live, const char *, Failure)>;
     struct Pending {
       std::shared_ptr<Socket> socket;
       Request request;
@@ -21,8 +22,8 @@ namespace spatial_transport {
       std::future<Live> work;
       Valid valid;
       Reply reply;
-      void respond(Live live, const char *error) {
-        reply(*socket, request, std::move(live), error);
+      void respond(Live live, const char *error, Failure reason = Failure::none) {
+        reply(*socket, request, std::move(live), error, reason);
         boost::system::error_code ec;
         socket->sock.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
         socket->sock.close(ec);
@@ -47,6 +48,9 @@ namespace spatial_transport {
         try {
           live = done->work.get();
           if (!live) throw std::runtime_error("MAT source unavailable");
+        } catch (const spatial_audio::MatEncoderUnavailable &e) {
+          done->respond({}, e.what(), e.reason);
+          return;
         } catch (const std::exception &e) {
           done->respond({}, e.what());
           return;

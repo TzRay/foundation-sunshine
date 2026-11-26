@@ -21,6 +21,7 @@ namespace spatial_audio {
       unsigned leases = 0, running = 0;
       bool observed = false;
       std::string last_error;
+      std::string recent_error, recent_error_stage;
       std::string first_error, first_error_stage, source, endpoint;
       uint64_t first_error_time_ms = 0, error_count = 0;
       uint32_t publisher_pid = 0, engine_pid = 0;
@@ -81,6 +82,8 @@ namespace spatial_audio {
       std::lock_guard lock(mutex_);
       value_.observed = true;
       value_.last_error = error;
+      value_.recent_error = error;
+      value_.recent_error_stage = stage;
       ++value_.error_count;
       if (value_.first_error.empty()) {
         value_.first_error = error;

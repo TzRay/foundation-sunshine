@@ -397,7 +397,7 @@ static void DescribePreparation() {
       // Preparation can succeed just as the request is cancelled.
       return std::make_shared<spatial_transport::LiveSession>();
     };
-    const auto reply = [&](Peer &peer, int &seq, auto live, const char *) {
+    const auto reply = [&](Peer &peer, int &seq, auto live, const char *, spatial_audio::MatEncoderFailure) {
       Check(std::this_thread::get_id() == handler);
       ++replies;
       lease = std::move(live);
@@ -441,6 +441,22 @@ static void DescribePreparation() {
     Check(!lease && replies == before + (scenario == 1 ? 0u : 1u));
     if (scenario != 1) Check(headers(client) == response(false, 6));
   }
+  for (bool permanent : {false, true}) {
+    tcp::socket client(io);
+    auto peer = connect(client, "DESCRIBE", 7);
+    io.restart();
+    const auto source = [permanent](const auto &) -> std::shared_ptr<spatial_transport::LiveSession> {
+      if (permanent) throw spatial_audio::MatEncoderUnavailable(spatial_audio::MatEncoderFailure::incompatible, "unsupported encoder");
+      throw std::runtime_error("source busy");
+    };
+    const auto reply = [&](Peer &p, int &seq, auto live, const char *error, spatial_audio::MatEncoderFailure reason) {
+      Check(!live && error && (reason == spatial_audio::MatEncoderFailure::incompatible) == permanent);
+      asio::write(p.sock, asio::buffer(response(permanent, seq)));
+    };
+    Check(prepare.begin(peer, 7, Clock::now() + 2s, source, [](const Peer &) { return true; }, reply));
+    io.run();
+    Check(headers(client) == response(permanent, 7));
+  }
   std::cout << "PASS loopback MAT preparation, parallel response, busy/retry, cancellation, expiry and ticket revocation\n";
 }
 
@@ -449,25 +465,42 @@ static void SourceGenerationChange() {
   using Clock = std::chrono::steady_clock;
   struct Pipe: TestSource {
     bool reusable = true, allowed = true;
-    bool restart() { return reusable; }
+    bool restart() {
+      if (reusable) n = 0;
+      return reusable;
+    }
     bool can_reprepare() const { return allowed; }
     bool supports_restart() const { return true; }
     void cancel_when(std::function<bool()>) {}
     void prepare(const std::string &, const std::string &, bool recovery, DWORD wait, Clock::time_point deadline) {
-      Check(recovery && wait > 0 && wait <= 1000 && Clock::now() < deadline);
+      Check(recovery && wait > 0 && wait <= 10000 && Clock::now() < deadline);
       limit = 2;
     }
   };
-  const auto deadline = Clock::now() + 1s;
+  const auto deadline = Clock::now() + 10s;
   auto source = std::make_unique<Pipe>();
+  source->limit = 20;
   unsigned wakes = 0;
+  struct Capture final: spatial_audio::MatSessionSource {
+    unsigned reuses = 0;
+    void ensure_ready(Pipe pipe, Deadline, const Cancelled &) override {
+      Check(pipe == Pipe::reuse);
+      ++reuses;
+    }
+    void verify(const spatial_audio::NativeMatPipeSource &) const override {}
+  };
   const auto active = [] { return false; };
   const auto wake = [&](auto until, const auto &cancelled) { Check(until == deadline && !cancelled()); ++wakes; };
   Check(!spatial_audio::recover_mat_pipe(*source, deadline, active, wake) && wakes == 0 && !source->stopped);
   uint8_t key[16] = {};
   spatial_transport::LiveSession old;
   old.profile = {100, 1};
+  old.recovery_supported = true;
   old.recovery_selected = 2;
+  auto capture = std::make_shared<Capture>();
+  auto reservation = std::make_shared<int>(1);
+  old.capture = capture;
+  old.reservation = reservation;
   Pipe *retiring = source.get();
   old.source = std::move(source);
   MockClient first(old.profile, key);
@@ -476,10 +509,10 @@ static void SourceGenerationChange() {
   try {
     spatial_transport::live_session(old, key, 16, [&](auto *p, auto n) {
       first.push(p, n);
-      if (first.received == 1) retiring->fail = true;
+      if (first.received == 19) retiring->fail = true;
     }, wait, active);
   } catch (const std::runtime_error &) { interrupted = true; }
-  Check(interrupted && first.received == 1 && first.ends == 0);
+  Check(interrupted && first.received == 19 && first.ends == 0);
   retiring->reusable = false;
   retiring->allowed = false;
   bool blocked = false;
@@ -487,9 +520,18 @@ static void SourceGenerationChange() {
   catch (const spatial_audio::MatSourceBlocked &) { blocked = true; }
   Check(blocked && wakes == 0);
   retiring->allowed = true;
-  spatial_transport::LiveSession next;
-  next.source = spatial_audio::recover_mat_pipe(*retiring, deadline, active, wake);
-  Check(next.source && wakes == 1 && retiring->stopped);
+  for (unsigned retry = 0; retry < 3; ++retry) {
+    bool unavailable = false;
+    try {
+      spatial_audio::recover_mat_pipe(*retiring, deadline, active, [](auto, const auto &) {
+        throw std::runtime_error("test publisher unavailable");
+      });
+    } catch (const std::runtime_error &e) { unavailable = std::string_view(e.what()) == "test publisher unavailable"; }
+    Check(unavailable && first.received == 19 && first.ends == 0);
+  }
+  auto replacement = spatial_audio::recover_mat_pipe(*retiring, deadline, active, wake);
+  Check(replacement && wakes == 1 && retiring->stopped);
+  old.source = std::move(replacement);
   spatial_transport::MatAudioRecovery recovery;
   recovery.initialize(old.profile.epoch, 2, 99);
   MAT_AUDIO_RECOVERY change {};
@@ -501,11 +543,21 @@ static void SourceGenerationChange() {
   ready.verb = MAT_RECOVERY_READY;
   ready.clientPort = 50001;
   Check(recovery.receive(ready) && recovery.start() && recovery.resumed());
-  next.profile = {change.newEpoch, change.domain};
-  MockClient second(next.profile, key);
-  spatial_transport::live_session(next, key, 16, [&](auto *p, auto n) { second.push(p, n); }, wait, active);
+  auto next = old.next_generation(change.newEpoch, change.ssrc, active);
+  Check(!old.source && !old.capture && !old.reservation && old.profile.epoch == 100);
+  Check(next->capture == capture && next->reservation == reservation && next->recovery_supported && next->recovery_selected == 2);
+  MockClient second(next->profile, key);
+  spatial_transport::live_session(*next, key, 16, [&](auto *p, auto n) { second.push(p, n); }, wait, active);
   Check(second.received == 2 && second.ends == 1);
-  std::cout << "PASS MAT source generation change, healthy reuse, blocked identity and one drained EOS\n";
+  auto &healthy = static_cast<Pipe &>(*next->source);
+  Check(!spatial_audio::recover_mat_pipe(healthy, deadline, active, wake) && wakes == 1);
+  next->capture->ensure_ready(spatial_audio::MatSessionSource::Pipe::reuse, deadline, active);
+  auto third = next->next_generation(change.newEpoch + 1, change.ssrc, active);
+  Check(third->capture == capture && third->reservation == reservation && third->source);
+  MockClient thirdClient(third->profile, key);
+  spatial_transport::live_session(*third, key, 16, [&](auto *p, auto n) { thirdClient.push(p, n); }, wait, active);
+  Check(capture->reuses == 1 && thirdClient.received == 2 && thirdClient.ends == 1);
+  std::cout << "PASS MAT source generation change after 19 cycles, three failed preparations and valid recovered frames on two successive recoveries\n";
 }
 
 static void

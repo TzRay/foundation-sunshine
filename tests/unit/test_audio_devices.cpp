@@ -339,3 +339,26 @@ TEST(AudioDevicesDefaultOutput, ASystemWithoutTheListHasNothingToSay) {
   EXPECT_TRUE(json["default_output"]["present"].get<bool>());
   EXPECT_EQ(json["default_output"]["reason"], "");
 }
+
+TEST(AudioDevicesSessionRoute, UsesTheClientHostPlaybackSettingAndChosenEndpoint) {
+  const std::vector<endpoint_t> devices {
+    make(flow_e::render, "realtek", "Headphones", "Realtek", "active", true),
+    make(flow_e::capture, "mic", "Steam Streaming Microphone", "Steam Streaming Microphone"),
+    make(flow_e::render, "steam", "Speakers", "Steam Streaming Speakers"),
+    make(flow_e::render, "hdmi", "Monitor", "GPU"),
+    make(flow_e::render, "absent", "Unplugged", "USB", "unplugged"),
+  };
+  const auto automatic = session_render_route(devices, "", "", false);
+  EXPECT_EQ(automatic.endpoint, "steam");
+  EXPECT_TRUE(automatic.switch_default);
+  const auto shared = session_render_route(devices, "", "", true);
+  EXPECT_EQ(shared.endpoint, "realtek");
+  EXPECT_FALSE(shared.switch_default);
+  EXPECT_EQ(session_render_route(devices, "", "Headphones", false).endpoint, "realtek");
+  EXPECT_EQ(session_render_route(devices, "REALTEK", "", true).endpoint, "realtek");
+  EXPECT_TRUE(session_render_route(devices, "steam", "", true).switch_default);
+  EXPECT_EQ(session_render_route(devices, "", "absent", false).endpoint, "");
+  // A stale saved host device only affects sessions that actually use it.
+  EXPECT_EQ(session_render_route(devices, "absent", "steam", false).endpoint, "steam");
+  EXPECT_EQ(session_render_route(devices, "absent", "steam", true).endpoint, "");
+}

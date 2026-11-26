@@ -8,5 +8,5 @@ $generator=(& $CMake -E capabilities|ConvertFrom-Json).generators.name | Where-O
 if(!$generator){throw "CMake does not support installed Visual Studio $major"}
 & $CMake -S $PSScriptRoot -B $Output -G $generator -A x64 -DBUILD_TESTING=OFF -DMAT_BUILD_TOOLS=ON
 if($LASTEXITCODE){throw 'Bundled MAT capture configure failed'}
-& $CMake --build $Output --config Release --target sunshine-plugin-mat-capture --parallel 2
+& $CMake --build $Output --config Release --target sunshine-plugin-mat-capture sunshine-audio-route --parallel 2
 if($LASTEXITCODE){throw 'Bundled MAT capture build failed'}

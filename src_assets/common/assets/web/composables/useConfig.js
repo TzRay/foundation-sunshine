@@ -77,6 +77,7 @@ const DEFAULT_TABS = [
       virtual_sink: '',
       mat_live: 'disabled',
       mat_source: 'objects',
+      mat_send_timeout_ms: 80,
       keep_sink_default: false,
       microphone_redirect_backend: 'auto',
       stream_mic: true,

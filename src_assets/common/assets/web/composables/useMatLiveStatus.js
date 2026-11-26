@@ -1,13 +1,15 @@
 import { ref } from 'vue'
 import { apiJson } from '../utils/apiFetch.js'
 
-export function matLiveFailureStage(status) {
+export function matLiveFailureStage(status, field = 'first_error_stage') {
   const stages = {
     prepare: 'source_prepare',
     'source-read': 'source_delivery',
     'encrypt-send': 'send',
     'send-queue': 'send_queue',
     pipe_prepare: 'source_prepare',
+    pipe_connect: 'pipe_connect',
+    pipe_handshake: 'pipe_handshake',
     pipe_play: 'source_start',
     pipe_owner: 'source_process',
     pipe_header: 'source_delivery',
@@ -21,7 +23,7 @@ export function matLiveFailureStage(status) {
     send: 'send',
     sender: 'send',
   }
-  return stages[status?.first_error_stage] ?? 'unknown'
+  return stages[status?.[field]] ?? 'unknown'
 }
 
 export function useMatLiveStatus() {

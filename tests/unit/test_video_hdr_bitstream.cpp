@@ -356,6 +356,16 @@ TEST(HdrBitstream, RpuInjectionIsIdempotent) {
   EXPECT_EQ(count_rpu_nals(twice), 1u);
 }
 
+TEST(HdrBitstream, FindsRpuStartCodesAtEveryVectorAlignment) {
+  for (size_t padding = 0; padding < 32; ++padding) {
+    const auto picture = make_nal(1, bytes_t(17 + padding, 0x55));
+    const auto old_rpu = make_nal(62, bytes_t(20, 0x33));
+    auto frame = concat({ picture, old_rpu });
+    ASSERT_TRUE(strip_hevc_dolby_vision_rpus(frame)) << padding;
+    EXPECT_EQ(frame, picture) << padding;
+  }
+}
+
 TEST(HdrBitstream, InjectionReplacesAStaleRpu) {
   // An access unit that already carries an RPU mid-stream (e.g. an encoder
   // that wrote one, or a retried frame) must end up with exactly the new RPU.

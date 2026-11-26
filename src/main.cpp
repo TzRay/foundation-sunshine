@@ -54,6 +54,8 @@
   #include "platform/windows/misc.h"
   #include "platform/windows/win_dark_mode.h"
   #include "spatial_audio/mat_capture_process.h"
+  #include "spatial_audio/mat_applied_config.h"
+  #include "spatial_audio/mat_desktop_route.h"
 #endif
 
 #ifdef _WIN32
@@ -787,8 +789,20 @@ main(int argc, char *argv[]) {
   // rtsp_stream do depend on the probe (codec support flags, YUV444 support),
   // so they stay behind it.
 #ifdef _WIN32
+  spatial_audio::MatConfigPublication mat_applied_config;
+  try {
+    spatial_audio::MatDesktopRoute::recover_abandoned();
+  } catch (const std::exception &e) {
+    BOOST_LOG(warning) << "Restore desktop audio route: " << e.what();
+  }
+  try {
+    mat_applied_config.publish(file_handler::path_from_utf8(config::sunshine.config_file), GetCurrentProcessId(),
+      native_mat_guard::created(GetCurrentProcess()), {config::audio.mat_live && config::audio.stream, config::audio.mat_source, config::audio.sink});
+  } catch (const std::exception &e) {
+    BOOST_LOG(warning) << e.what();
+  }
   if (config::audio.mat_live && config::audio.stream && config::audio.mat_source == "objects") {
-    spatial_audio::mat_capture_process.start(config::audio.virtual_sink.empty() ? config::audio.sink : config::audio.virtual_sink);
+    spatial_audio::mat_capture_process.start();
   }
 #endif
   crash::context::set_phase(crash::context::phase_e::listeners);

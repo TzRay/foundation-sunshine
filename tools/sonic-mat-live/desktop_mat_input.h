@@ -3,6 +3,7 @@
 #include "plugin_bridge.h"
 #include <algorithm>
 #include <deque>
+#include <string>
 
 namespace sonic_live {
   // The WASAPI endpoint supplies the clock for the whole connection. Hold two
@@ -21,8 +22,10 @@ namespace sonic_live {
       uint32_t input, wire, type, content;
     };
     BedInput bed_;
+    std::wstring endpoint_;
     PluginBridge bridge_;
     uint64_t domain_ = 0, generation_ = 0, active_generation_ = 0;
+    uint64_t last_rejected_domain_ = 0;
     std::map<uint64_t, int64_t> live_domains_;
     const int64_t period_;
     std::deque<ObjectBlock> objects_;
@@ -30,6 +33,12 @@ namespace sonic_live {
     std::vector<Identity> active_, next_;
     uint32_t index_ = 0, next_id_ = 1;
     std::unique_ptr<receiver::Slot> output_ = std::make_unique<receiver::Slot>();
+
+    void discard_object_input() {
+      objects_.clear();
+      domain_ = 0;
+      bridge_ = {};
+    }
 
     void render(const receiver::Slot &input, uint64_t generation, int64_t first, int64_t last) {
       auto &out = *output_;
@@ -72,51 +81,81 @@ namespace sonic_live {
     }
 
   public:
-    explicit DesktopMatInput(uint32_t mask, int64_t hz = receiver::hz()):
-        bed_(mask, BedSubmission::subset), period_(hz / 100) {
+    DesktopMatInput(uint32_t mask, const std::wstring &endpoint, int64_t hz = receiver::hz()):
+        bed_(mask, BedSubmission::subset), endpoint_(endpoint), period_(hz / 100) {
       active_.reserve(20); next_.reserve(20);
+    }
+    void select_desktop(uint32_t mask, const std::wstring &endpoint) {
+      bed_ = BedInput(mask, BedSubmission::subset);
+      endpoint_ = endpoint;
+      discard_object_input();
+      desktop_.clear();
+      live_domains_.clear();
+      last_rejected_domain_ = 0;
     }
     bool using_objects() const { return active_generation_ != 0; }
 
-    void retire(uint64_t domain) {
+    // A feed that supplies endpoint IDs must also scope its end notifications.
+    void retire(uint64_t domain, const std::wstring &source_endpoint) {
+      if (!source_endpoint.empty() && !_wcsicmp(source_endpoint.c_str(), endpoint_.c_str())) {
+        retire_renderer(domain);
+      }
+    }
+    void observe(const q4::Quantum &q, int64_t first, int64_t last, uint32_t rate,
+                 const std::wstring &source_endpoint) {
+      if (!source_endpoint.empty() && !_wcsicmp(source_endpoint.c_str(), endpoint_.c_str())) {
+        observe_renderer(q, first, last, rate);
+      }
+    }
+
+    // The bundled renderer feed supplies domain IDs only. Use its sole active
+    // object stream on the desktop clock without attributing it to a device.
+    void retire_renderer(uint64_t domain) {
       live_domains_.erase(domain);
+      if (last_rejected_domain_ == domain) last_rejected_domain_ = 0;
       if (domain && domain == domain_) {
         domain_ = 0;
         bridge_ = {};
       }
     }
-    void observe(const q4::Quantum &q, int64_t first, int64_t last, uint32_t rate) {
-      if (!q.fullSpanLayoutReady || q.frames != receiver::frames || rate != 48000) {
-        retire(q.domain);
-        return;
-      }
+    void observe_renderer(const q4::Quantum &q, int64_t first, int64_t last, uint32_t rate) {
       const bool dynamic = std::any_of(q.objects.begin(), q.objects.end(), [](const q4::Object &o) { return o.state.audio.type == 1; });
       if (!dynamic) {
         // A Dolby headphone renderer can emit a buffered output callback with
         // no new object samples. It consumes no desktop interval.
-        if (!q.objects.empty() || !q.producedBytes) retire(q.domain);
+        if (!q.objects.empty() || !q.producedBytes) retire_renderer(q.domain);
         return;
       }
       std::erase_if(live_domains_, [&](const auto &entry) { return first - entry.second > 3 * period_; });
-      if (domain_ && !live_domains_.contains(domain_)) retire(domain_);
+      if (domain_ && !live_domains_.contains(domain_)) retire_renderer(domain_);
       live_domains_[q.domain] = first;
-      // Object records identify a renderer, not its endpoint. With two
-      // simultaneous object-bearing renderers the Steam loopback is the
-      // unambiguous input; never mix in the other renderer.
-      if (live_domains_.size() != 1) {
-        objects_.clear();
-        domain_ = 0;
-        bridge_ = {};
+      // Two simultaneous object-bearing domains cannot replace a single
+      // desktop interval without dropping one of them.
+      if (live_domains_.size() != 1 || !q.fullSpanLayoutReady || q.frames != receiver::frames || rate != 48000 ||
+          q.objects.size() > sonic_live::objects) {
+        discard_object_input();
         return;
       }
       if (!domain_) {
         domain_ = q.domain;
         ++generation_;
       }
-      bridge_.push(q, first, last, rate, [&](const receiver::Slot &packet) {
-        objects_.push_back({generation_, std::make_unique<receiver::Slot>(packet)});
-        return true;
-      });
+      // The bridge checks object identities, positions, channel layout and
+      // samples. A rejected object block must leave the desktop clock running.
+      try {
+        bridge_.push(q, first, last, rate, [&](const receiver::Slot &packet) {
+          objects_.push_back({generation_, std::make_unique<receiver::Slot>(packet)});
+          return true;
+        }, false);
+        last_rejected_domain_ = 0;
+      } catch (const std::runtime_error &error) {
+        if (last_rejected_domain_ != q.domain) {
+          fprintf(stderr, "Desktop MAT using PCM after rejecting renderer %llu: %s\n", q.domain, error.what());
+        }
+        last_rejected_domain_ = q.domain;
+        discard_object_input();
+        return;
+      }
       // Keep the pending objects bounded if the endpoint stops delivering PCM.
       while (objects_.size() > 6) objects_.pop_front();
     }

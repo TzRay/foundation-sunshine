@@ -149,6 +149,7 @@ namespace rtsp_stream {
     int negotiated_dynamic_hdr_format { 0 };
     std::string negotiated_dynamic_hdr_fallback;
     bool mat_live_described { false };
+    int mat_unavailable_reason = 0;
     bool mat_live_selected { false };
     std::shared_ptr<spatial_transport::LiveSession> mat_live;
   };

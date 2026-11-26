@@ -5,6 +5,7 @@
 #include "audio_devices.h"
 
 #include "audio_default_wait.h"
+#include "audio_sink_plan.h"
 
 #include <algorithm>
 #include <cctype>
@@ -78,6 +79,33 @@ namespace audio_devices {
       return result;
     }
   }  // namespace
+
+  session_render_route_t
+  session_render_route(const std::vector<endpoint_t> &devices, const std::string &speaker,
+                       const std::string &virtual_speaker, bool play_on_host) {
+    const endpoint_t *selected = nullptr, *configured_virtual = nullptr, *steam = nullptr, *system = nullptr;
+    for (const auto &device : devices) {
+      if (device.flow != flow_e::render || !is_active(device)) continue;
+      const auto matches = [&](const std::string &value) {
+        return !value.empty() && (equals(value, device.id) || equals(value, device.name) ||
+          equals(value, device.adapter) || equals(value, device.description));
+      };
+      if (!selected && matches(speaker)) selected = &device;
+      if (!configured_virtual && matches(virtual_speaker)) configured_virtual = &device;
+      if (!steam && classify_virtual(device) == virtual_kind::steam_streaming) steam = &device;
+      if (device.is_default) system = &device;
+    }
+    const auto target = audio_sink_plan::choose_virtual_target(virtual_speaker, speaker,
+      selected && is_virtual_output_kind(classify_virtual(*selected)));
+    if (target == audio_sink_plan::virtual_target_e::audio_sink) return {selected->id, true};
+    if (!play_on_host) {
+      if (target == audio_sink_plan::virtual_target_e::virtual_sink)
+        return {configured_virtual ? configured_virtual->id : std::string {}, true};
+      if (steam) return {steam->id, true};
+    }
+    if (!speaker.empty()) return {selected ? selected->id : std::string {}, false};
+    return {system ? system->id : std::string {}, false};
+  }
 
   std::string_view
   form_factor_name(int form_factor) {

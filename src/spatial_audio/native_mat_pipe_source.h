@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <thread>
 #if defined(_WIN32)
   #ifndef NOMINMAX
     #define NOMINMAX
@@ -16,6 +17,24 @@
   #include <windows.h>
   #include <filesystem>
 namespace spatial_audio {
+  inline std::string
+  mat_pipe_owner_error(HANDLE process, DWORD pid, const char *role, bool can_wait) {
+    DWORD code = STILL_ACTIVE;
+    DWORD error = ERROR_SUCCESS;
+    if (can_wait) {
+      const auto wait = WaitForSingleObject(process, 0);
+      if (wait == WAIT_TIMEOUT) return {};
+      if (wait == WAIT_FAILED) error = GetLastError();
+    }
+    if (!error) {
+      if (!GetExitCodeProcess(process, &code)) error = GetLastError();
+      else if (!can_wait && code == STILL_ACTIVE) return {};
+    }
+    const auto owner = std::string(role) + " PID " + std::to_string(pid);
+    return error ? owner + " status query failed (Win32 " + std::to_string(error) + ")" :
+                   owner + " exited with code " + std::to_string(code);
+  }
+
   class NativeMatPipeSource final: public EncodedAudioSource {
     HANDLE pipe_ = INVALID_HANDLE_VALUE, publisher_ = nullptr, engine_ = nullptr;
     mat_capture::PipeIo pipe_io_;
@@ -84,10 +103,18 @@ namespace spatial_audio {
       require(GetProcessTimes(p, &c, &e, &k, &u) != 0, "MAT process creation time");
       return (uint64_t(c.dwHighDateTime) << 32) | c.dwLowDateTime;
     }
-    static bool
-    alive(HANDLE p) {
-      DWORD code = 0;
-      return GetExitCodeProcess(p, &code) && code == STILL_ACTIVE;
+    std::string
+    owner_error() const {
+      auto publisher = mat_pipe_owner_error(publisher_, native_.publisher_pid, "publisher", true);
+      if (!publisher.empty()) return publisher;
+      return mat_pipe_owner_error(engine_, native_.engine_pid, "audio engine", false);
+    }
+    void
+    check_owners() {
+      auto error = owner_error();
+      if (error.empty()) return;
+      reprepare_allowed_ = true;
+      throw std::runtime_error(error);
     }
     static std::wstring
     image(HANDLE p) {
@@ -96,14 +123,31 @@ namespace spatial_audio {
       require(QueryFullProcessImageNameW(p, 0, path, &n) != 0, "MAT publisher/engine image");
       return std::wstring(path, n);
     }
+    static std::string pipe_failure(const char *operation, DWORD code) {
+      const char *reason = "Windows operation failed";
+      switch (code) {
+        case ERROR_FILE_NOT_FOUND: reason = "capture pipe has not been published"; break;
+        case ERROR_PIPE_BUSY: reason = "all capture pipe instances are in use"; break;
+        case ERROR_NO_DATA:
+        case ERROR_BROKEN_PIPE:
+        case ERROR_PIPE_NOT_CONNECTED: reason = "publisher disconnected"; break;
+        case ERROR_TIMEOUT: reason = "timed out"; break;
+        case ERROR_OPERATION_ABORTED: reason = "cancelled"; break;
+      }
+      return std::string("MAT pipe ") + operation + ": " + reason + " (Win32 " + std::to_string(code) + ")";
+    }
     void
     io(void *data, DWORD bytes, bool writing, DWORD timeout = 2000) {
       if (pipe_io_.transfer(pipe_, data, bytes, writing, timeout, cancelled_)) return;
       const auto code = pipe_io_.error();
       reprepare_allowed_ = code == ERROR_BROKEN_PIPE || code == ERROR_PIPE_NOT_CONNECTED ||
         code == ERROR_NO_DATA || code == ERROR_TIMEOUT;
-      require(pipe_io_.error() != ERROR_TIMEOUT && pipe_io_.error() != ERROR_OPERATION_ABORTED, "MAT pipe I/O timeout/cancel");
-      throw std::runtime_error("MAT pipe disconnected/I/O failure");
+      auto message = pipe_failure(writing ? "write" : "read", code);
+      if (status_leased_) {
+        const auto owner = owner_error();
+        if (!owner.empty()) message += "; " + owner;
+      }
+      throw std::runtime_error(message);
     }
 
   public:
@@ -124,6 +168,7 @@ namespace spatial_audio {
     prepare(const std::string &name, const std::string &producer, bool tryRecovery = false, DWORD connect_wait_ms = 0,
             std::chrono::steady_clock::time_point prepare_deadline = std::chrono::steady_clock::time_point::max(), bool wait_if_busy = true) {
       require(state_ == State::preparing, "Native MAT source lease already prepared/closed");
+      const char *stage = "pipe_prepare";
       try {
         require(!name.empty() && name.starts_with("\\\\.\\pipe\\SunshineMatLive-") &&
                   (!producer.empty() || name == mat_auto_pipe),
@@ -131,11 +176,14 @@ namespace spatial_audio {
         require(name.find_first_of("\r\n") == std::string::npos, "MAT pipe name");
         // Keep attempt expiry separate from global cancellation. A pending I/O
         // uses the remaining budget as its timeout, so expiry stays retryable.
-        const auto prepare_timeout = [&](DWORD maximum) {
+        const auto check_cancelled = [&] {
           if (cancelled_()) {
             reprepare_allowed_ = false;
             throw std::runtime_error("MAT pipe cancelled");
           }
+        };
+        const auto prepare_timeout = [&](DWORD maximum) {
+          check_cancelled();
           const auto now = std::chrono::steady_clock::now();
           if (now >= prepare_deadline) {
             reprepare_allowed_ = true;
@@ -148,17 +196,23 @@ namespace spatial_audio {
           io(data, bytes, writing, prepare_timeout(2000));
         };
         const auto connect = [&](DWORD wait_ms, bool wait_busy) {
-          const auto deadline = GetTickCount64() + wait_ms;
+          stage = "pipe_connect";
+          using Clock = std::chrono::steady_clock;
+          const auto deadline = (std::min)(prepare_deadline, Clock::now() + std::chrono::milliseconds(wait_ms));
+          DWORD code = ERROR_SUCCESS;
           do {
             prepare_timeout(0);
             pipe_ = CreateFileW(std::filesystem::path(name).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             if (pipe_ != INVALID_HANDLE_VALUE) break;
-            const auto code = GetLastError();
+            code = GetLastError();
             reprepare_allowed_ = code == ERROR_PIPE_BUSY || code == ERROR_FILE_NOT_FOUND;
-            if (!reprepare_allowed_ || (code == ERROR_PIPE_BUSY && !wait_busy) || !wait_ms || GetTickCount64() >= deadline) break;
-            Sleep(10);
-          } while (true);
-          require(pipe_ != INVALID_HANDLE_VALUE, "Native MAT capture is not armed or is leased");
+            if (!reprepare_allowed_ || (code == ERROR_PIPE_BUSY && !wait_busy) || !wait_ms) break;
+            std::this_thread::sleep_until((std::min)(deadline, Clock::now() + std::chrono::milliseconds(10)));
+          } while (Clock::now() < deadline);
+          if (pipe_ == INVALID_HANDLE_VALUE) {
+            check_cancelled();
+            throw std::runtime_error(pipe_failure("open", code));
+          }
           reprepare_allowed_ = false;
           ULONG id = 0;
           require(GetNamedPipeServerProcessId(pipe_, &id), "Native MAT pipe publisher PID");
@@ -168,6 +222,7 @@ namespace spatial_audio {
           return id;
         };
         ULONG pid = connect(connect_wait_ms, wait_if_busy);
+        stage = "pipe_handshake";
         char command[8];
         uint8_t header[mat_capture::descriptor_bytes];
         restart_supported_ = tryRecovery;
@@ -176,16 +231,23 @@ namespace spatial_audio {
           prepare_io(command, 8, true);
           prepare_io(header, sizeof(header), false);
         }
-        catch (...) {
+        catch (const std::exception &first) {
           const auto code = pipe_io_.error();
           if (!tryRecovery || cancelled_() || (code != ERROR_BROKEN_PIPE && code != ERROR_PIPE_NOT_CONNECTED && code != ERROR_NO_DATA)) throw;
           close();
           restart_supported_ = false;
-          pid = connect(2000, true);
-          memcpy(command, "MCAPOPEN", 8);
-          prepare_io(command, 8, true);
-          prepare_io(header, sizeof(header), false);
+          try {
+            pid = connect(2000, true);
+            stage = "pipe_handshake";
+            memcpy(command, "MCAPOPEN", 8);
+            prepare_io(command, 8, true);
+            prepare_io(header, sizeof(header), false);
+          } catch (...) {
+            if (!cancelled_()) mat_live_status.failed(first.what(), "pipe_handshake");
+            throw;
+          }
         }
+        stage = "pipe_prepare";
         reprepare_allowed_ = false;
         require(mat_capture::decode_descriptor(header, native_), "Native MAT descriptor (test/file sources forbidden)");
         require(pid == native_.publisher_pid, "Native MAT pipe publisher PID");
@@ -210,7 +272,7 @@ namespace spatial_audio {
       }
       catch (const std::exception &e) {
         error_ = e.what();
-        mat_live_status.failed(error_, "pipe_prepare");
+        if (!cancelled_()) mat_live_status.failed(error_, stage);
         state_ = State::fault;
         close();
         throw;
@@ -231,10 +293,7 @@ namespace spatial_audio {
       if (!restart_supported_ || pipe_ == INVALID_HANDLE_VALUE) return false;
       if (state_ != State::idle && state_ != State::running) return false;
       try {
-        if (WaitForSingleObject(publisher_, 0) != WAIT_TIMEOUT || !alive(engine_)) {
-          reprepare_allowed_ = true;
-          throw std::runtime_error("Native MAT owner exited");
-        }
+        check_owners();
         // A previous client preparation can leave an authenticated source paused.
         if (state_ == State::idle) return true;
         const auto deadline = GetTickCount64() + 2000;
@@ -288,10 +347,7 @@ namespace spatial_audio {
       const auto began = std::chrono::steady_clock::now();
       const char *stage = "pipe_owner";
       try {
-        if (WaitForSingleObject(publisher_, 0) != WAIT_TIMEOUT || !alive(engine_)) {
-          reprepare_allowed_ = true;
-          throw std::runtime_error("Native MAT owner exited");
-        }
+        check_owners();
         auto status = mat_capture::read_record([this, &stage](void *p, size_t n, bool writing) {
           stage = writing ? "pipe_end_ack" : n == mat_capture::record_bytes ? "pipe_header" : "pipe_payload";
           io(p, (DWORD) n, writing);

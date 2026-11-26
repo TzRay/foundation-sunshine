@@ -6,6 +6,15 @@
 #include <vector>
 
 namespace spatial_audio {
+  // A missing or incompatible encoder is a capability result during DESCRIBE.
+  // A busy source or a failed read is still a retryable preparation error.
+  enum class MatEncoderFailure { none = 0, missing = 1, incompatible = 2 };
+  class MatEncoderUnavailable: public std::runtime_error {
+  public:
+    MatEncoderFailure reason;
+    MatEncoderUnavailable(MatEncoderFailure reason, const std::string &message): std::runtime_error(message), reason(reason) {}
+  };
+
   enum class Format : uint32_t { mat_iec61937 = 1,
     diagnostic_call_plan = 0x80000001u };
   enum class State : uint32_t { idle,

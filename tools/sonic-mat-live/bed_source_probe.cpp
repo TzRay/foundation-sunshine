@@ -1,18 +1,15 @@
 // Opt-in real-endpoint check. Plays one second of quiet per-channel test tones,
 // then verifies the loopback clock continues for one second without that stream.
 #include "bed_source.h"
+#include "desktop_pcm_capture.h"
 #include <array>
+#include <future>
 
-int
-wmain(int argc, wchar_t **argv) {
+static int tone(const wchar_t *device) {
   try {
-    if (argc != 3 || std::wstring_view(argv[1]) != L"--endpoint") {
-      puts("bed-source-probe --endpoint ENDPOINT_ID|default (one second test tones, one second idle)");
-      return 2;
-    }
     using namespace sonic_live;
     using Microsoft::WRL::ComPtr;
-    BedSource source(argv[2]);
+    BedSource source(device);
     ComPtr<IMMDeviceEnumerator> enumerator;
     ComPtr<IMMDevice> endpoint;
     ComPtr<IAudioClient> client;
@@ -95,4 +92,85 @@ wmain(int argc, wchar_t **argv) {
     fprintf(stderr, "BED_SOURCE_PROBE_FAILED %s\n", e.what());
     return 1;
   }
+}
+
+static void session_endpoints(const wchar_t *first, const wchar_t *second, bool restart_reader) {
+  using namespace sonic_live;
+  if (!_wcsicmp(first, second)) throw std::runtime_error("Two different render endpoints required");
+  auto name = L"Local\\SunshineMatPcmTest-" + std::to_wstring(GetCurrentProcessId());
+  spatial_audio::MatDesktopEndpoint host(name, true), reader(name, false);
+  auto capture = std::make_unique<DesktopPcmCapture>(L"", &reader);
+  host.select(L"{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}");
+  capture->next();
+  const auto missing = host.reported_error();
+  check(missing.rfind("BED_ENDPOINT_MISSING (HRESULT 0x", 0) == 0, "Endpoint failure lost its Windows error");
+  printf("SESSION_PCM_MISSING %s\n", missing.c_str());
+  for (const wchar_t *selected : {first, second}) {
+    auto generation = host.select(selected);
+    const auto deadline = GetTickCount64() + 4000;
+    while (!host.ready(generation)) {
+      capture->next();
+      if (GetTickCount64() >= deadline) throw std::runtime_error("Silent desktop did not produce PCM");
+      Sleep(1);
+    }
+    for (unsigned attempt = 1; attempt <= 5; ++attempt) {
+      const auto before = receiver::qpc();
+      const auto buffered_until = capture->captured_until_qpc();
+      if (restart_reader) {
+        reader.complete(generation, {}, "Test desktop reader disconnected");
+        capture = std::make_unique<DesktopPcmCapture>(L"", &reader);
+      }
+      const auto resumed = restart_reader ? host.retry_reader(generation) : host.select(selected);
+      reader.complete(generation, selected);
+      check(!host.ready(resumed), "Old connection acknowledged a new audio session");
+      const auto until = GetTickCount64() + 1000;
+      const receiver::Slot *packet = nullptr;
+      while (!host.ready(resumed)) {
+        packet = capture->next();
+        if (GetTickCount64() >= until) throw std::runtime_error("Fresh PCM did not arrive on resume");
+        if (!packet) Sleep(1);
+      }
+      check(packet && packet->header.firstQpc >= before, "Resume accepted a pre-request WASAPI packet");
+      check(packet->header.firstQpc >= buffered_until, "Resume accepted an already buffered WASAPI packet");
+      printf("FRESH_PCM endpoint=%ls resume=%u generation=%lu firstQpc=%lld requestedQpc=%lld bufferedUntilQpc=%lld\n",
+             selected, attempt, resumed, static_cast<long long>(packet->header.firstQpc),
+             static_cast<long long>(before), static_cast<long long>(buffered_until));
+      generation = resumed;
+    }
+    if (restart_reader) continue;
+    for (const wchar_t *playing : {first, second}) {
+      auto rendered = std::async(std::launch::async, tone, playing);
+      unsigned blocks = 0, tone_blocks = 0;
+      while (rendered.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+        if (auto packet = capture->next()) {
+          ++blocks;
+          for (unsigned i = 0; i < packet->header.calls; ++i) {
+            const auto &channel = packet->calls[i];
+            if (channel.type != 2 || channel.flags == 8) continue;
+            double real = 0, imaginary = 0;
+            for (int k = 0; k < receiver::frames; ++k) {
+              const double phase = k * (6.283185307179586 * 440 / 48000);
+              real += channel.pcm[k] * std::cos(phase);
+              imaginary += channel.pcm[k] * std::sin(phase);
+            }
+            if (2 * std::hypot(real, imaginary) / receiver::frames > .002) ++tone_blocks;
+          }
+        } else Sleep(1);
+      }
+      printf("SESSION_PCM selected=%ls playing=%ls blocks=%u toneBlocks=%u\n", selected, playing, blocks, tone_blocks);
+      if (rendered.get() || blocks < 150 || (selected == playing ? tone_blocks < 40 : tone_blocks > 5))
+        throw std::runtime_error("Session PCM endpoint isolation failed");
+    }
+  }
+}
+
+int wmain(int argc, wchar_t **argv) {
+  if (argc == 3 && std::wstring_view(argv[1]) == L"--endpoint") return tone(argv[2]);
+  const bool restart_reader = argc == 4 && std::wstring_view(argv[1]) == L"--restart-reader";
+  if (argc == 4 && (restart_reader || std::wstring_view(argv[1]) == L"--session-endpoints")) {
+    try { session_endpoints(argv[2], argv[3], restart_reader); return 0; }
+    catch (const std::exception &e) { fprintf(stderr, "%s\n", e.what()); return 1; }
+  }
+  fputs("bed-source-probe --endpoint ID | --session-endpoints FIRST_ID SECOND_ID | --restart-reader FIRST_ID SECOND_ID\n", stderr);
+  return 2;
 }

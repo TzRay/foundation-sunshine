@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
-import { SETTING_META } from 'foundation-ui/settings/index.js'
+const { SETTING_META } = await import(process.env.FOUNDATION_UI_DIR
+  ? pathToFileURL(join(process.env.FOUNDATION_UI_DIR, 'src/settings/index.js')).href
+  : 'foundation-ui/settings/index.js')
 
 const WEB = dirname(fileURLToPath(import.meta.url))
 const ROOT = fileURLToPath(new URL('../../../../../', import.meta.url))
@@ -70,7 +72,7 @@ const HOST_DEFAULTS = Object.freeze({
   key_repeat_frequency: 24.9, always_send_scancodes: true, key_rightalt_to_key_win: false, mouse: true,
   high_resolution_scrolling: true, native_pen_touch: true, native_touchpad_optimization: true, capture_cursor: true,
   amf_draw_mouse_cursor: false, virtual_mouse: true, audio_sink: null, virtual_sink: null, keep_sink_default: false,
-  install_steam_audio_drivers: true, stream_audio: true, mat_live: false, mat_source: 'objects', stream_mic: true, max_bitrate: 0,
+  install_steam_audio_drivers: true, stream_audio: true, mat_live: false, mat_source: 'objects', mat_send_timeout_ms: 80, stream_mic: true, max_bitrate: 0,
   output_name: null, vdd_keep_enabled: false, vdd_headless_create: false, vdd_reuse: false, variable_refresh_rate: false,
   minimum_fps_target: 0, microphone_redirect_backend: 'auto', display_device_prep: 'no_operation', resolution_change: 'automatic',
   manual_resolution: null, refresh_rate_change: 'automatic', manual_refresh_rate: null, hdr_prep: 'automatic',

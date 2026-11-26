@@ -1,6 +1,11 @@
 # common target definitions
 # this file will also load platform specific macros
 
+option(SUNSHINE_MAT_PER_PACKET_PACING "Test individual MAT packet deadlines in the production sender" OFF)
+if (SUNSHINE_MAT_PER_PACKET_PACING)
+    set_property(SOURCE src/stream.cpp APPEND PROPERTY COMPILE_DEFINITIONS SUNSHINE_MAT_PER_PACKET_PACING=1)
+endif()
+
 add_executable(sunshine "${CMAKE_SOURCE_DIR}/src/main.cpp")
 # cmake-add-custom-command-20261120, DEPENDS: regenerate when a log statement moves.
 find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)

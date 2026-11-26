@@ -4,6 +4,12 @@
  */
 #include "video_hdr_bitstream.h"
 
+#if defined(__SSE2__) || (defined(_MSC_VER) && !defined(_M_ARM64EC) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
+  #include <bit>
+  #include <emmintrin.h>
+  #define SUNSHINE_HEVC_SSE2
+#endif
+
 namespace video::hdr_bitstream {
 
   namespace {
@@ -136,6 +142,32 @@ namespace video::hdr_bitstream {
       return true;
     }
 
+    /// Return the offset of the 00 00 01 triple, including for a four-byte start code.
+    std::optional<size_t>
+    find_hevc_start_code(std::span<const uint8_t> au, size_t offset) {
+#ifdef SUNSHINE_HEVC_SSE2
+      // Check 16 possible start positions. The last triple uses bytes 15 through 17.
+      for (; offset + 18 <= au.size(); offset += 16) {
+        const auto *p = au.data() + offset;
+        const auto first = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+        const auto second = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 1));
+        const auto third = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 2));
+        const auto two_zeros = _mm_cmpeq_epi8(_mm_or_si128(first, second), _mm_setzero_si128());
+        const auto one = _mm_cmpeq_epi8(third, _mm_set1_epi8(1));
+        const auto matches = static_cast<unsigned>(_mm_movemask_epi8(_mm_and_si128(two_zeros, one)));
+        if (matches) {
+          return offset + std::countr_zero(matches);
+        }
+      }
+#endif
+      for (; offset + 3 <= au.size(); ++offset) {
+        if (au[offset] == 0 && au[offset + 1] == 0 && au[offset + 2] == 1) {
+          return offset;
+        }
+      }
+      return std::nullopt;
+    }
+
     /**
      * Offset of the first VCL NAL unit's start code prefix.
      *
@@ -147,18 +179,14 @@ namespace video::hdr_bitstream {
      */
     std::optional<size_t>
     hevc_insert_offset(std::span<const uint8_t> au) {
-      for (size_t offset = 0; offset + 3 <= au.size();) {
-        if (au[offset] != 0x00 || au[offset + 1] != 0x00 || au[offset + 2] != 0x01) {
-          ++offset;
-          continue;
-        }
-
-        const size_t header = offset + 3;
+      size_t offset = 0;
+      while (const auto start_code = find_hevc_start_code(au, offset)) {
+        const size_t header = *start_code + 3;
         if (header >= au.size()) {
           return std::nullopt;
         }
         if (((au[header] >> 1) & 0x3F) <= hevc_last_vcl_nut) {
-          return offset;
+          return start_code;
         }
         offset = header + 1;
       }
@@ -227,33 +255,10 @@ namespace video::hdr_bitstream {
         --begin;
       }
 
-      const size_t payload = start_code + 3;
-      size_t next = payload + 1;
-      while (next + 3 <= au.size() &&
-             !(au[next] == 0x00 && au[next + 1] == 0x00 && au[next + 2] == 0x01)) {
-        ++next;
-      }
-      const size_t end = (next + 3 <= au.size()) ? next : au.size();
+      const size_t end = find_hevc_start_code(au, start_code + 4).value_or(au.size());
       au.erase(au.begin() + static_cast<std::ptrdiff_t>(begin),
         au.begin() + static_cast<std::ptrdiff_t>(end));
       return begin;
-    }
-
-    /**
-     * Offset of the next 0x000001 start code at or after `from`, or nullopt.
-     *
-     * The returned offset points at the first 0x00 of the matched triple, so
-     * additional zeros in front of it stay attributed to whatever precedes
-     * them — the same convention hevc_insert_offset() uses.
-     */
-    std::optional<size_t>
-    find_hevc_start_code(std::span<const uint8_t> au, size_t from) {
-      for (size_t offset = from; offset + 3 <= au.size(); ++offset) {
-        if (au[offset] == 0x00 && au[offset + 1] == 0x00 && au[offset + 2] == 0x01) {
-          return offset;
-        }
-      }
-      return std::nullopt;
     }
 
   }  // namespace

@@ -44,15 +44,14 @@ export function matSourceAdvice(list, sink, status, source, virtualSink) {
   // The native manager can select an active MAT endpoint when a saved ID has disappeared.
   const selected = sink ? findDevice(usable, sink) : null
   const desktop = source === 'objects' && (virtualSink ? findDevice(usable, virtualSink) : selected)
-  const steamDesktop = desktop?.virtual === 'steam_streaming'
-  const device = (steamDesktop && desktop) || selected || confirmed || (!sink ? usable.find(d => d.isDefault) : null)
+  const device = desktop || selected || confirmed || (!sink ? usable.find(d => d.isDefault) : null)
   let mode = 'unknown'
   if (device) {
     if (device.nativeMat === true || (confirmed?.id === device.id && status.source === 'native')) mode = 'native'
     else if (device.maxDynamicObjects > 0) mode = 'objects'
     else if (device.maxDynamicObjects === 0 && device.bedCompatible === true) mode = 'bed'
   }
-  return { device, confirmed, mode, steamDesktop }
+  return { device, confirmed, mode }
 }
 
 /** Devices a person can pick: the ones that work now. */

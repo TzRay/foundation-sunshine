@@ -5,6 +5,7 @@
 #include "capture_runtime_hashes.h"
 #include "mat_endpoint.h"
 #include "mat_retry.h"
+#include "../../src/spatial_audio/mat_applied_config.h"
 #include "managed_capture.h"
 #include "mat_manager_policy.h"
 #include "../../src/spatial_audio/mat_manager_control.h"
@@ -13,7 +14,6 @@
 #include <fstream>
 #include <functiondiscoverykeys_devpkey.h>
 #include <shlobj.h>
-#include <sstream>
 #include <taskschd.h>
 
 namespace {
@@ -74,26 +74,6 @@ namespace {
     require(bool(input), "Manager file unavailable");
     return { std::istreambuf_iterator<char>(input), {} };
   }
-  std::map<std::string, std::string>
-  settings(const fs::path &path) {
-    std::map<std::string, std::string> out;
-    std::istringstream input(read(path));
-    std::string line;
-    while (std::getline(input, line)) {
-      const auto end = line.find('#');
-      line = line.substr(0, end);
-      const auto equals = line.find('=');
-      if (equals == line.npos) continue;
-      auto trim = [](std::string s) {
-        const auto first = s.find_first_not_of(" \r\n\t");
-        return first == s.npos ? std::string {} : s.substr(first, s.find_last_not_of(" \r\n\t") - first + 1);
-      };
-      out[trim(line.substr(0, equals))] = trim(line.substr(equals + 1));
-    }
-    return out;
-  }
-  bool
-  enabled(const std::string &s) { return s == "enabled" || s == "true" || s == "1"; }
   struct Engine {
     DWORD pid = 0;
     uint64_t created = 0;
@@ -229,7 +209,8 @@ namespace {
     return ((uint64_t(value.dwHighDateTime) << 32) | value.dwLowDateTime) / 10000 - 11644473600000ull;
   }
   void
-  state(const fs::path &directory, const char *status, const std::string &error, const std::wstring &id, const Engine &audio, HANDLE child, const fs::path &log, const std::string &source) {
+  state(const fs::path &directory, const char *status, const std::string &error, const std::wstring &id, const Engine &audio,
+        HANDLE child, const fs::path &log, const std::string &source, const Engine &appliedHost) {
     const auto temporary = directory / L"manager.tmp";
     {
       std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
@@ -238,6 +219,7 @@ namespace {
              << ",\"source\":" << quote(source) << ",\"endpoint\":" << quote(utf8(id))
              << ",\"updated_ms\":" << now_ms() << ",\"manager_pid\":" << GetCurrentProcessId()
              << ",\"manager_created\":" << native_mat_guard::created(GetCurrentProcess())
+             << ",\"applied_host_pid\":" << appliedHost.pid << ",\"applied_host_created\":" << appliedHost.created
              << ",\"publisher_pid\":" << (child ? GetProcessId(child) : 0)
              << ",\"publisher_created\":" << (child ? native_mat_guard::created(child) : 0)
              << ",\"engine_pid\":" << audio.pid << ",\"engine_created\":" << audio.created
@@ -451,22 +433,24 @@ RunBedManager(int argc, wchar_t **argv) {
       std::wstring desired;
       bool source_enabled = false, cleanup_blocked = false, cleanup_pending = false;
       std::unique_ptr<sonic_live::BedSource> bootstrap;
+      Engine appliedHost {};
       try {
-        auto values = settings(config);
         const auto hostGeneration = host_identity(host);
-        sourceKind = values["mat_source"];
-        if (!enabled(values["mat_live"]) || (sourceKind != "bed" && sourceKind != "native") ||
-            (!values["stream_audio"].empty() && !enabled(values["stream_audio"]))) {
+        const auto applied = spatial_audio::MatConfigPublication::read(config, hostGeneration.pid, hostGeneration.created);
+        sourceKind = applied ? applied->mode : "";
+        if (applied) appliedHost = hostGeneration;
+        if (!applied) {
+          status = "waiting_host";
+        }
+        else if (!applied->enabled || (sourceKind != "bed" && sourceKind != "native")) {
           status = "disabled";
           failedIdentity.clear();
           retry_after = 0;
           retry.reset();
         }
-        else if (!hostGeneration.pid || !hostGeneration.created)
-          status = "waiting_host";
         else {
           source_enabled = true;
-          const auto selected = sourceKind == "bed" ? bed_endpoint(wide(values["audio_sink"])) : endpoint(endpointId);
+          const auto selected = sourceKind == "bed" ? bed_endpoint(wide(applied->sink)) : endpoint(endpointId);
           endpointId = selected.substr(0, selected.find(L'|'));
           audio = engine();
           if (!audio.pid) {
@@ -563,7 +547,7 @@ RunBedManager(int argc, wchar_t **argv) {
         lastState = status;
         lastError = error;
       }
-      state(directory, status.c_str(), error, endpointId, audio, child, log, sourceKind);
+      state(directory, status.c_str(), error, endpointId, audio, child, log, sourceKind, appliedHost);
       // Acknowledge only after applying the current host/config generation.
       // Sunshine must not lease a surviving old pipe during a fast restart.
       if (cleanup_blocked) SetEvent(blocked); else ResetEvent(blocked);
@@ -573,7 +557,7 @@ RunBedManager(int argc, wchar_t **argv) {
       }
     }
     stop_child();
-    state(directory, "stopped", {}, endpointId, audio, nullptr, log, sourceKind);
+    state(directory, "stopped", {}, endpointId, audio, nullptr, log, sourceKind, {});
     CloseHandle(stop);
     CloseHandle(request);
     CloseHandle(ack);

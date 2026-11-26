@@ -3,6 +3,7 @@
  * @brief Definitions for the configuration of Sunshine.
  */
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -556,6 +557,7 @@ namespace config {
     true,  // install_steam_drivers
     false,  // mat_live (selects the capture owner by source)
     "objects"s,  // mat_source (retain explicit object capture unless selected)
+    80,  // mat_send_timeout_ms
   };
 
   stream_t stream {
@@ -1631,6 +1633,11 @@ namespace config {
     bool_f(vars, "mat_live", audio.mat_live);
     string_f(vars, "mat_source", audio.mat_source);
     if (audio.mat_source != "bed" && audio.mat_source != "native" && audio.mat_source != "objects") audio.mat_source = "objects";
+    constexpr std::array mat_send_timeouts { 60, 70, 80, 100, 120 };
+    int_f(vars, "mat_send_timeout_ms", audio.mat_send_timeout_ms);
+    if (std::find(mat_send_timeouts.begin(), mat_send_timeouts.end(), audio.mat_send_timeout_ms) == mat_send_timeouts.end()) {
+      audio.mat_send_timeout_ms = 80;
+    }
 
     string_restricted_f(vars, "origin_web_ui_allowed", nvhttp.origin_web_ui_allowed, { "pc"sv, "lan"sv, "wan"sv });
 

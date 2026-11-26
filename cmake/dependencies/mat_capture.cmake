@@ -13,6 +13,7 @@ file(GLOB_RECURSE _mat_inputs CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/tools/mat-capture/*.h"
     "${CMAKE_SOURCE_DIR}/tools/mat-capture/*.cpp"
     "${CMAKE_SOURCE_DIR}/src/spatial_audio/*.h"
+    "${CMAKE_SOURCE_DIR}/src/platform/windows/audio_route_*.h"
     "${CMAKE_SOURCE_DIR}/src/spatial_audio/*.cpp")
 add_custom_command(OUTPUT "${MAT_CAPTURE_BUILD}/package.stamp"
     COMMAND "${MAT_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
@@ -24,6 +25,7 @@ add_custom_command(OUTPUT "${MAT_CAPTURE_BUILD}/package.stamp"
         "${CMAKE_SOURCE_DIR}/tools/sonic-mat-live/runtime_hashes.cmake"
         "${CMAKE_SOURCE_DIR}/tools/sonic-mat-live/package.ps1"
     BYPRODUCTS "${MAT_CAPTURE_BUILD}/sunshine-plugin-mat-capture.exe"
+        "${MAT_CAPTURE_BUILD}/sunshine-audio-route.exe"
         "${MAT_CAPTURE_BUILD}/sunshine-plugin-object-tap.dll"
         "${MAT_CAPTURE_BUILD}/sunshine-sonic-mat-worker.dll"
     VERBATIM)

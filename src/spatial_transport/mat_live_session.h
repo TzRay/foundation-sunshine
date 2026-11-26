@@ -2,6 +2,7 @@
 #include "../../third-party/moonlight-common-c/src/MatLiveCrypto.h"
 #include "../../third-party/moonlight-common-c/src/MatLiveProfile.h"
 #include "../spatial_audio/native_mat_pipe_source.h"
+#include "../spatial_audio/mat_session_source.h"
 #include "mat_fragmenter.h"
 #include <atomic>
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <openssl/rand.h>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace spatial_transport {
   struct LiveDiagnostics {
@@ -20,6 +22,7 @@ namespace spatial_transport {
   };
   struct LiveSession {
     std::shared_ptr<void> reservation;
+    std::shared_ptr<spatial_audio::MatSessionSource> capture;
     LI_MAT_LIVE_PROFILE profile {};
     std::unique_ptr<spatial_audio::EncodedAudioSource> source;
     std::atomic<bool> started { false };
@@ -29,6 +32,21 @@ namespace spatial_transport {
     std::function<bool()> source_cancelled;
     LiveDiagnostics diagnostics;
     std::function<void(const LiveDiagnostics &)> report;
+
+    std::shared_ptr<LiveSession> next_generation(uint64_t epoch, uint32_t new_ssrc, std::function<bool()> cancelled) {
+      auto next = std::make_shared<LiveSession>();
+      next->profile = profile;
+      next->profile.epoch = epoch;
+      next->ssrc = new_ssrc;
+      next->recovery_supported = recovery_supported;
+      next->recovery_selected = recovery_selected;
+      next->source_cancelled = std::move(cancelled);
+      next->reservation = std::move(reservation);
+      next->capture = std::move(capture);
+      next->source = std::move(source);
+      report = {};
+      return next;
+    }
   };
   inline std::shared_ptr<LiveSession>
   prepare_live(const std::string &pipe, const std::string &producer, bool try_recovery = false,
@@ -81,7 +99,8 @@ namespace spatial_transport {
   // Every packet is independently authenticated using a 64-bit counter before RTP/FEC.
   template <class Emit, class Wait, class Cancel>
   uint64_t
-  live_session(LiveSession &session, const uint8_t *key, size_t key_size, Emit emit, Wait wait, Cancel cancelled) {
+  live_session(LiveSession &session, const uint8_t *key, size_t key_size, Emit emit, Wait wait, Cancel cancelled,
+    bool per_packet = false, std::chrono::milliseconds send_timeout = std::chrono::milliseconds(80)) {
     using spatial_audio::require;
     using Clock = std::chrono::steady_clock;
     require(session.source && !session.started.exchange(true), "Live MAT source lease already used");
@@ -147,12 +166,8 @@ namespace spatial_transport {
         "Live MAT source descriptor/sequence/clock");
       spatial_audio::validate_carrier(frame.bytes);
       require(cycles < uint64_t(INT64_MAX) / 20000000, "Live MAT cycle counter overflow");
-      // Pace the 15 four-packet FEC data groups across the source cycle. Per-
-      // fragment timers leave only 333us after the last fragment, so timer
-      // overshoot plus encryption/hash/I/O can make every 20ms cycle run late
-      // and gradually fill the live source queue. Group pacing matches the
-      // sender's four-packet credit window and leaves the final group interval
-      // for that work. Keep each cycle tied to source availability.
+      // All deadlines are relative to this source cycle. The FEC and sender
+      // credit groups stay four packets wide under either schedule.
       const auto cycle_start = Clock::now();
       frame.epoch = session.profile.epoch;
       frame.domain = session.profile.domain;
@@ -161,9 +176,9 @@ namespace spatial_transport {
       fragment(frame, [&](const uint8_t *data, size_t) {
         diagnostics.stage = "pacing";
         const auto fragment_index = index++;
-        const auto group_fragment = (fragment_index / 4) * 4;
+        const auto scheduled_fragment = per_packet ? fragment_index : (fragment_index / 4) * 4;
         diagnostics.group = fragment_index / 4;
-        auto target = cycle_start + std::chrono::microseconds(uint64_t(group_fragment) * 20000 / MAT_WIRE_FRAGMENTS);
+        auto target = cycle_start + std::chrono::microseconds(uint64_t(scheduled_fragment) * 20000 / MAT_WIRE_FRAGMENTS);
         while (Clock::now() < target) {
           require(!cancelled(), "Live MAT cancelled");
           wait(target - Clock::now());
@@ -171,13 +186,13 @@ namespace spatial_transport {
         const auto now = Clock::now();
         const auto late_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(now - target).count());
         diagnostics.late_max_us = (std::max)(diagnostics.late_max_us, late_us);
-        if (fragment_index % 4 == 0) {
-          group_start = now;
+        if (fragment_index % 4 == 0) group_start = now;
+        if (per_packet || fragment_index % 4 == 0) {
           ++diagnostics.samples;
           diagnostics.over_10ms += late_us >= 10000;
           diagnostics.over_60ms += late_us >= 60000;
         }
-        if (late_us >= 60000) throw std::runtime_error("Live MAT missed deadline; lateUs=" + std::to_string(late_us) +
+        if (now - target >= send_timeout) throw std::runtime_error("Live MAT missed deadline; lateUs=" + std::to_string(late_us) +
           " cycle=" + std::to_string(cycles) + " group=" + std::to_string(diagnostics.group));
         diagnostics.stage = "encrypt-send";
         send(data);

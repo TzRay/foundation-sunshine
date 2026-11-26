@@ -5,7 +5,7 @@ function Get-MatTrustedHash($Manifest,[string]$Name){
  return [string]$entries[0].sha256
 }
 function Assert-MatBuildArtifacts([string]$Root,$Manifest){
- foreach($name in @('sunshine-plugin-mat-capture.exe','sunshine-plugin-object-tap.dll','sunshine-sonic-mat-worker.dll')){
+ foreach($name in @('sunshine-audio-route.exe','sunshine-plugin-mat-capture.exe','sunshine-plugin-object-tap.dll','sunshine-sonic-mat-worker.dll')){
   if((Get-FileHash -LiteralPath (Join-Path $Root $name)).Hash.ToLower() -ne (Get-MatTrustedHash $Manifest $name)){throw "Binary differs from build: $name"}
  }
 }

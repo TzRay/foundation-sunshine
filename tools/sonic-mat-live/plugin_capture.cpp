@@ -5,7 +5,7 @@
 #include "native_session.h"
 #include "plugin_bridge.h"
 #include "bed_source.h"
-#include "desktop_mat_input.h"
+#include "desktop_pcm_capture.h"
 #include "bed_route.h"
 int RunBedCapture(int argc, wchar_t **argv);
 int RunBedManager(int argc, wchar_t **argv);
@@ -13,7 +13,18 @@ int RunNativeOutput(int argc, wchar_t **argv);
 int RunAudioSessions(int argc, wchar_t **argv);
 static std::wstring automaticUserSid;
 static std::wstring desktopEndpoint;
+static std::unique_ptr<spatial_audio::MatDesktopEndpoint> desktopSelection;
 static HANDLE objectsActive;
+static void
+ReportCaptureStopped(const char *message) noexcept {
+  if (!desktopSelection) return;
+  try {
+    desktopSelection->capture_stopped(message);
+  } catch (const std::exception &e) {
+    // Reporting is best effort. The original failure still owns teardown.
+    fprintf(stderr, "MAT status unavailable: %s\n", e.what());
+  }
+}
 static bool
 OriginalPluginBytes(HANDLE engine) {
   constexpr DWORD rvas[] = { 0xfa3b0, 0x2fd90, 0x45be0, 0x31e00, 0x74b50, 0x733f8 };
@@ -40,24 +51,8 @@ PluginRate(HANDLE engine, uint64_t renderer) {
 }
 int
 wmain(int argc, wchar_t **argv) {
-  if (argc == 4 && std::wstring_view(argv[1]) == L"--desktop-audio-route") {
-    HANDLE lease = OpenMutexW(SYNCHRONIZE, FALSE, argv[3]);
-    if (!lease) return 1;
-    try {
-      if (WaitForSingleObject(lease, 0) == WAIT_TIMEOUT) {
-        sonic_live::BedRoute route(argv[2]);
-        route.start();
-        const DWORD end = WaitForSingleObject(lease, INFINITE);
-        if (!route.restore() || (end != WAIT_OBJECT_0 && end != WAIT_ABANDONED)) throw std::runtime_error("Desktop route ended unexpectedly");
-      }
-      CloseHandle(lease);
-      return 0;
-    } catch (const std::exception &e) {
-      fprintf(stderr, "MAT desktop audio route failed: %s\n", e.what());
-      CloseHandle(lease);
-      return 1;
-    }
-  }
+  if (argc == 4 && std::wstring_view(argv[1]) == L"--desktop-audio-route")
+    return sonic_live::desktop_audio_route(argv[2], argv[3]);
   if (argc >= 2 && std::wstring_view(argv[1]) == L"--list-audio-sessions")
     return RunAudioSessions(argc, argv);
   if (argc >= 2 && (std::wstring_view(argv[1]) == L"--install-bed" || std::wstring_view(argv[1]) == L"--supervise-bed" || std::wstring_view(argv[1]) == L"--stop-manager"))
@@ -104,6 +99,8 @@ wmain(int argc, wchar_t **argv) {
       automaticUserSid = argv[5];
       if (argc == 7) {
         desktopEndpoint = argv[6];
+        if (desktopEndpoint == L"session-endpoint")
+          desktopSelection = std::make_unique<spatial_audio::MatDesktopEndpoint>(argv[4], false);
         objectsActive = OpenEventW(EVENT_MODIFY_STATE, FALSE, (std::wstring(argv[4]) + L"-objects").c_str());
         require(objectsActive, "Desktop MAT source status unavailable");
       }
@@ -146,6 +143,7 @@ wmain(int argc, wchar_t **argv) {
     }
     catch (const std::exception &e) {
       printf("AUTOMATIC_FAILED %s win32=%lu\n", e.what(), GetLastError());
+      ReportCaptureStopped(e.what());
       return 1;
     }
   }
@@ -253,13 +251,10 @@ wmain(int argc, wchar_t **argv) {
     auto epoch = (Qpc() & INT64_MAX) | 1;
     controller = std::thread([&, codec, codecBase, vendor = dolby.directory, epoch, began, limit] {try {
             q4::Assembler assembler;sonic_live::PluginBridge bridge;std::map<uint64_t,uint32_t> rates;std::map<uint64_t,int64_t> starts;uint64_t selected=0;
-            std::unique_ptr<sonic_live::BedSource> desktop;
-            std::unique_ptr<sonic_live::DesktopMatInput> input;
-            sonic_live::BedBlock block;
+            std::unique_ptr<sonic_live::DesktopPcmCapture> desktop;
             if (!desktopEndpoint.empty()) {
               native = std::make_unique<NativeSession>(engine, codec, codecBase, vendor, 0xbed0001, epoch, shared, "desktop-objects");
-              desktop = std::make_unique<sonic_live::BedSource>(desktopEndpoint);
-              input = std::make_unique<sonic_live::DesktopMatInput>(desktop->mask());
+              desktop = std::make_unique<sonic_live::DesktopPcmCapture>(desktopEndpoint, desktopSelection.get());
             }
             for(;;){auto now=GetTickCount64();InterlockedExchange64(&ring->heartbeat,now);if(native)native->heartbeat();
                 require(!Read64(&ring->droppedFull)&&!Read64(&ring->droppedBusy)&&!Read64(&ring->invalid)&&!Read64(&ring->unboundAfterArming)&&!ring->error,"Plugin callback loss/ABI violation");require(WaitForSingleObject(engine,0)==WAIT_TIMEOUT,"Pinned plugin engine exited");
@@ -270,8 +265,8 @@ wmain(int argc, wchar_t **argv) {
                     q4::Quantum quantum;bool complete=false;
                     try {complete=assembler.push(h,s.pcm,quantum);}catch(const std::exception& e){
                         printf("PLUGIN_RECORD_REJECT reason=%s sequence=%llu domain=%llu pass=%llu kind=%u call=%llu frames=%u type=0x%x properties=0x%x flags=0x%x result=0x%08x gain=%g\n",e.what(),h.audio.sequence,h.domain,h.pass,h.kind,h.call,h.audio.frames,h.audio.type,h.properties,h.flags,static_cast<unsigned>(h.result),h.audio.callGain);throw;}
-                    if (complete && input) {
-                      input->observe(quantum, starts.at(h.domain), h.audio.qpc, rates.at(h.domain));
+                    if (complete && desktop) {
+                      if (auto *input = desktop->input()) input->observe_renderer(quantum, starts.at(h.domain), h.audio.qpc, rates.at(h.domain));
                     } else if(complete){
                         if(!selected&&!quantum.objects.empty()){selected=quantum.domain;uint32_t mask=0,dynamic=0;
                             for(const auto& o:quantum.objects){if(o.source.audio.type==1)++dynamic;else mask|=o.source.audio.type;}
@@ -282,30 +277,27 @@ wmain(int argc, wchar_t **argv) {
                         else if(selected)bridge.push(quantum,starts.at(h.domain),h.audio.qpc,rates.at(h.domain),[&](const receiver::Slot& packet){if(!native)native=std::make_unique<NativeSession>(engine,codec,codecBase,vendor,bridge.renderer(),epoch,shared,"plugin-reencode");return native->send(packet);});
                     }
                     if(h.kind==q4::DomainEnd){
-                        if (input) input->retire(h.domain);
+                        if (desktop && desktop->input()) desktop->input()->retire_renderer(h.domain);
                         rates.erase(h.domain);starts.erase(h.domain);
                         if(h.domain==selected)require(h.reason==q4::CaptureStop,"Selected plugin domain retired; end epoch");
                     }
                     InterlockedExchange64(&ring->read,++r);
                 }
-                if (input) {
-                  while (desktop->next(block, 0)) {
-                    const bool was_objects = input->using_objects();
-                    if (auto packet = input->desktop(block.pcm, block.firstQpc, block.lastQpc)) {
-                      require(native->send(*packet), "Desktop MAT encoder refused audio");
-                      if (was_objects != input->using_objects()) {
-                        if (input->using_objects()) SetEvent(objectsActive); else ResetEvent(objectsActive);
-                        printf("MAT_INPUT source=%s frame=%u\n", input->using_objects() ? "objects" : "bed", packet->header.index);
-                      }
-                    }
+                if (desktop) {
+                  while (auto packet = desktop->next()) {
+                    require(native->send(*packet), "Desktop MAT encoder refused audio");
+                    if (desktop->input()->using_objects()) SetEvent(objectsActive); else ResetEvent(objectsActive);
                   }
                 }
-                {std::lock_guard lock(shared.mutex);require(!shared.failed,"Native plugin MAT output/consumer failed");}
+                {
+                  std::lock_guard lock(shared.mutex);
+                  if (shared.failed) throw std::runtime_error(shared.error.empty() ? "MAT output/consumer failed" : shared.error);
+                }
                 if(limit&&GetTickCount64()-began>=limit*1000)SetEvent(stop);if(interrupted||WaitForSingleObject(stop,0)==WAIT_OBJECT_0)InterlockedExchange(&ring->stop,1);
                 if(WaitForSingleObject(thread,0)==WAIT_OBJECT_0){if(Read64(&ring->read)!=Read64(&ring->write))continue;
                     require(ring->status==2&&!ring->error&&(interrupted||WaitForSingleObject(stop,0)==WAIT_OBJECT_0),"Unclean plugin capture end");assembler.finish();
-                    if (input) {
-                      require(native->send(input->finish()), "Desktop MAT encoder refused end");
+                    if (desktop) {
+                      if (auto *input = desktop->input()) require(native->send(input->finish()), "Desktop MAT encoder refused end");
                       native->finish();
                       ResetEvent(objectsActive);
                     } else if(native){bridge.finish([&](const receiver::Slot& packet){return native->send(packet);});native->finish();}
@@ -313,7 +305,12 @@ wmain(int argc, wchar_t **argv) {
                     printf("PLUGIN_STOP passes=%llu inputSamples=%llu outputOnlyPasses=%llu restored=1\n",bridge.passes(),bridge.samples(),bridge.outputOnlyPasses());break;}
                 Sleep(1);
             }
-        }catch(const std::exception& e){printf("PLUGIN_CONTROLLER_FAILURE %s\n",e.what());Broken(shared,e.what());InterlockedExchange(&ring->stop,1);} });
+        } catch (const std::exception &e) {
+          printf("PLUGIN_CONTROLLER_FAILURE %s\n", e.what());
+          ReportCaptureStopped(e.what());
+          Broken(shared, e.what());
+          InterlockedExchange(&ring->stop, 1);
+        } });
     mat_capture::Descriptor descriptor;
     descriptor.kind = mat_capture::native_object_source;
     descriptor.publisher_pid = GetCurrentProcessId();
@@ -329,9 +326,11 @@ wmain(int argc, wchar_t **argv) {
     require(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0 && ring->status == 2 && !ring->error, "Plugin hooks did not restore cleanly");
     printf("STOP cycles=%llu failed=%d error=%s restored=1 renderCalls=%lld calls=%lld invalid=%lld\n", shared.cycles, shared.failed, shared.error.c_str(), Read64(&ring->renderCalls), Read64(&ring->calls), Read64(&ring->invalid));
     result = shared.failed ? 1 : 0;
+    if (shared.failed && !shared.error.empty()) ReportCaptureStopped(shared.error.c_str());
   }
   catch (const std::exception &e) {
     printf("FAILED %s win32=%lu\n", e.what(), GetLastError());
+    ReportCaptureStopped(e.what());
     if (ring) InterlockedExchange(&ring->stop, 1);
     InterlockedExchange(&interrupted, 1);
     if (controller.joinable()) controller.join();

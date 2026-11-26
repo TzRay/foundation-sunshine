@@ -34,8 +34,12 @@ namespace audio_sink_plan {
    * Windows default, so the default has to be switched to that device, exactly as it is for `virtual_sink`. A virtual device has
    * no speakers: the stream runs on it whether or not the client asks to play the audio on the host (sink_t::null_is_selected_device).
    */
-  virtual_target_e
-  choose_virtual_target(const std::string &virtual_sink, const std::string &audio_sink, bool audio_sink_is_virtual);
+  inline virtual_target_e
+  choose_virtual_target(const std::string &virtual_sink, const std::string &audio_sink, bool audio_sink_is_virtual) {
+    if (!virtual_sink.empty()) return virtual_target_e::virtual_sink;
+    if (!audio_sink.empty() && audio_sink_is_virtual) return virtual_target_e::audio_sink;
+    return virtual_target_e::steam_streaming;
+  }
 
   /// The channel counts a virtual device is tried with for a stream of `stream_channels` channels, widest first, always ending with 2.
   std::vector<int>

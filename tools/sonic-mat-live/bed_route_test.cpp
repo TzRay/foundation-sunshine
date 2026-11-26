@@ -1,76 +1,64 @@
-#include "bed_route_state.h"
+#include "bed_route.h"
 #include <cstdio>
 #include <stdexcept>
+using audio_route::BedRouteState;
+using audio_route::RouteOwner;
 
 static void check(bool okay, const char *message) {
   if (!okay) throw std::runtime_error(message);
 }
-int main() {
+int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && std::wstring_view(argv[1]) == L"--desktop-audio-route")
+    return sonic_live::desktop_audio_route(argv[2], argv[3]);
+  if (argc != 1) return 2;
   try {
-    const std::array<std::wstring, 3> original { L"console", L"media", L"communications" };
+    const std::array<std::wstring, 3> original {L"headphones", L"monitor", L"communications"};
+    const RouteOwner first {17, 100, 1}, second {17, 100, 2};
     auto defaults = original;
-    auto read = [&](int role) { return defaults[role]; };
-    auto write = [&](int role, const std::wstring &id) { defaults[role] = id; };
-    unsigned failed = 0;
-    auto error = [&](int role, const char *) { failed |= 1u << role; };
+    BedRouteState journal;
+    auto read = [&](size_t role) { return defaults[role]; };
+    auto write = [&](size_t role, const auto &value) { defaults[role] = value; };
+    auto save = [&](const auto &record) { journal = record; };
+    unsigned errors = 0;
+    auto error = [&](size_t, const char *) { ++errors; };
+    // Each helper reloads the shared record. Give the old helper a late release.
+    auto take = [&](RouteOwner owner, const auto &target) { auto s = journal; s.take(owner, target, read, write, save); };
+    auto release = [&](RouteOwner owner) { auto s = journal; return s.release(owner, read, write, save, error); };
 
-    // Reproduce the old two-owner ordering: the new host snapshots Steam,
-    // then the previous publisher restores, then the new host selects Steam.
-    // The new publisher also saves Steam and neither new owner can restore.
-    sonic_live::BedRouteState previous, next;
-    previous.start(L"Steam", read, write);
-    const auto hostOriginal = defaults; // audio_control_t::capture_default_device_roles
-    previous.restore(read, write, error);
-    // audio_control_t::set_default_device_roles writes every role, including
-    // roles that matched Steam at the earlier snapshot.
-    for (int role = 0; role < 3; ++role) write(role, L"Steam");
-    next.start(L"Steam", read, write);
-    for (int role = 0; role < 3; ++role)
-      if (defaults[role] == L"Steam" && hostOriginal[role] != L"Steam") write(role, hostOriginal[role]);
-    next.restore(read, write, error);
-    check(defaults == std::array<std::wstring, 3> { L"Steam", L"Steam", L"Steam" }, "Two-owner ordering reproduction");
-    puts("REPRO two route owners can lose all original defaults during reconnect");
+    take(first, L"Steam");
+    take(second, L"Steam");
+    check(release(first) && defaults[1] == L"Steam" && journal.owner == second, "Old release took over the new route");
+    check(release(second) && defaults == original && !journal.owner.pid, "Original roles lost during handoff");
 
-    // Only the publisher owns the route now. Its pipe loop closes the prior
-    // lease before admitting the next; preserve the original on each reconnect.
-    defaults = original;
-    sonic_live::BedRouteState route;
-    for (int connection = 0; connection < 3; ++connection) {
-      route.start(L"Steam", read, write);
-      route.start(L"Steam", read, write); // A repeated start must not overwrite the backup.
-      check(route.restore(read, write, error) && defaults == original, "Single-owner reconnect restoration");
-    }
-    route.start(L"Steam", read, write);
-    defaults[1] = L"user-selected";
-    route.restore(read, write, error);
-    check(defaults[0] == original[0] && defaults[1] == L"user-selected" && defaults[2] == original[2], "User route override was replaced");
+    take(first, L"Steam");
+    defaults[2] = L"user communications";
+    take(second, L"USB");
+    check(release(first) && defaults[1] == L"USB", "Stale release after retarget");
+    defaults[0] = L"user headphones";
+    check(release(second) && defaults[0] == L"user headphones" && defaults[1] == original[1] &&
+      defaults[2] == L"user communications", "Manual defaults lost across retarget");
 
     defaults = original;
-    route.start(L"Steam", read, write);
-    check(!route.restore(read, [&](int role, const std::wstring &id) {
-      if (role == 0) throw std::runtime_error("Original console device unavailable");
-      write(role, id);
-    }, error), "Failed role reported as restored");
-    check(failed == 1 && defaults[0] == L"Steam" && defaults[1] == original[1] && defaults[2] == original[2], "One unavailable default skipped restoration of the other roles");
-
-    defaults = original;
-    bool selectionFailed = false;
+    take(first, L"Steam");
     try {
-      route.start(L"Steam", read, [&](int role, const std::wstring &id) {
-        if (role == 1) throw std::runtime_error("Selection failed");
+      auto s = journal;
+      s.take(second, L"USB", read, [&](size_t role, const auto &id) {
+        if (role == 1) throw std::runtime_error("simulated device removal");
         write(role, id);
-      });
-    }
-    catch (const std::runtime_error &) {
-      selectionFailed = true;
-    }
-    check(selectionFailed && route.active(), "Partial selection lost its restore state");
-    check(route.restore(read, write, error) && defaults == original, "Partial selection rollback");
-    puts("PASS route ownership, reconnect, user override and independent role restoration; hardwareRoutesChanged=0");
+      }, save);
+    } catch (const std::runtime_error &) {}
+    check(journal.owner == second && defaults[0] == L"USB" && defaults[2] == L"Steam", "Partial handoff setup");
+    check(release(first) && release(second) && defaults == original, "Partial handoff could not restore both targets");
+
+    take(first, L"Steam");
+    auto s = journal;
+    check(!s.release(first, read, [&](size_t role, const auto &id) {
+      if (role == 1) throw std::runtime_error("device temporarily unavailable");
+      write(role, id);
+    }, save, error) && errors == 1 && journal.owner == first, "Failed restoration was discarded");
+    defaults[0] = L"Steam"; // The user changed a role that was already released.
+    check(release(first) && defaults[0] == L"Steam" && defaults[1] == original[1], "Retried an already released role");
+    puts("PASS overlapping route leases, changed endpoints, manual override, partial handoff and retry");
     return 0;
-  }
-  catch (const std::exception &e) {
-    fprintf(stderr, "%s\n", e.what());
-    return 1;
-  }
+  } catch (const std::exception &e) { fprintf(stderr, "%s\n", e.what()); return 1; }
 }

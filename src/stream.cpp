@@ -5,6 +5,7 @@
 #include "endpoint_refresh.h"
 #include "process.h"
 #include "spatial_transport/mat_live_session.h"
+#include "spatial_audio/mat_source_control.h"
 #include "spatial_audio/mat_pipe_recovery.h"
 #include "spatial_transport/mat_send_progress.h"
 #include "spatial_transport/mat_send_buffers.h"
@@ -92,6 +93,7 @@ extern "C" {
 #include "streaming/perf_recorder.h"
 #include "streaming/session_join_stage.h"
 #include "streaming/video_pacing.h"
+#include "streaming/video_packet_layout.h"
 #include "streaming/video_fec_order.h"
 #include "sync.h"
 #include "thread_safe.h"
@@ -105,7 +107,6 @@ extern "C" {
 #include "platform/common.h"
 #ifdef _WIN32
   #include "platform/windows/mmcss_audio.h"
-  #include "spatial_audio/mat_desktop_route.h"
 #endif
 #include "touch_keyboard_session.h"
 #include "telemetry/hooks.h"
@@ -1448,53 +1449,6 @@ namespace stream {
       }
     }
   }  // namespace fec
-
-  /**
-   * @brief Combines two buffers and inserts new buffers at each slice boundary of the result.
-   * @param insert_size The number of bytes to insert.
-   * @param slice_size The number of bytes between insertions.
-   * @param data1 The first data buffer.
-   * @param data2 The second data buffer.
-   */
-  std::vector<uint8_t>
-  concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2) {
-    auto data_size = data1.size() + data2.size();
-    auto pad = data_size % slice_size != 0;
-    auto elements = data_size / slice_size + (pad ? 1 : 0);
-
-    std::vector<uint8_t> result;
-    result.resize(elements * insert_size + data_size);
-
-    auto next = std::begin(data1);
-    auto end = std::end(data1);
-    for (auto x = 0; x < elements; ++x) {
-      void *p = &result[x * (insert_size + slice_size)];
-
-      // For the last iteration, only copy to the end of the data
-      if (x == elements - 1) {
-        slice_size = data_size - (x * slice_size);
-      }
-
-      // Test if this slice will extend into the next buffer
-      if (next + slice_size > end) {
-        // Copy the first portion from the first buffer
-        auto copy_len = end - next;
-        std::copy(next, end, (char *) p + insert_size);
-
-        // Copy the remaining portion from the second buffer
-        next = std::begin(data2);
-        end = std::end(data2);
-        std::copy(next, next + (slice_size - copy_len), (char *) p + copy_len + insert_size);
-        next += slice_size - copy_len;
-      }
-      else {
-        std::copy(next, next + slice_size, (char *) p + insert_size);
-        next += slice_size;
-      }
-    }
-
-    return result;
-  }
 
   std::vector<uint8_t>
   replace(const std::string_view &original, const std::string_view &old, const std::string_view &_new) {
@@ -3809,6 +3763,8 @@ namespace stream {
     }
 
     streaming::video_pacer_t video_pacer;
+    // All sends and the current frame's parity job finish before this buffer is reused.
+    std::vector<uint8_t> packetized_frame;
     std::optional<boost::asio::thread_pool> interleave_worker;
     std::vector<char> interleave_batch;
 
@@ -3989,24 +3945,10 @@ namespace stream {
       // outer NV_VIDEO_PACKET headers are still required by RTP transport.
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
       auto payload_blocksize = blocksize - sizeof(video_packet_raw_t);
-      std::vector<uint8_t> payload_new;
-      if (is_pyrowave) {
-        const auto packet_count = (payload.size() + payload_blocksize - 1) / payload_blocksize;
-        payload_new.resize(packet_count * sizeof(video_packet_raw_t) + payload.size());
-        for (std::size_t index = 0; index < packet_count; ++index) {
-          const auto offset = index * payload_blocksize;
-          const auto chunk_size = std::min(payload_blocksize, payload.size() - offset);
-          auto *destination = payload_new.data() + index * (sizeof(video_packet_raw_t) + payload_blocksize);
-          std::memset(destination, 0, sizeof(video_packet_raw_t));
-          std::memcpy(destination + sizeof(video_packet_raw_t), payload.data() + offset, chunk_size);
-        }
-      }
-      else {
-        payload_new = concat_and_insert(sizeof(video_packet_raw_t), payload_blocksize,
-          std::string_view { (char *) &frame_header, sizeof(frame_header) }, payload);
-      }
-
-      payload = std::string_view { (char *) payload_new.data(), payload_new.size() };
+      const auto frame_prefix = is_pyrowave ? std::string_view {} :
+        std::string_view { reinterpret_cast<const char *>(&frame_header), sizeof(frame_header) };
+      streaming::packetize_video_frame(packetized_frame, sizeof(video_packet_raw_t), payload_blocksize, frame_prefix, payload);
+      payload = { reinterpret_cast<const char *>(packetized_frame.data()), packetized_frame.size() };
 
       const auto frame_data = (payload.size() + blocksize - 1) / blocksize;
       if (!is_pyrowave) {
@@ -4870,11 +4812,14 @@ namespace stream {
     uint32_t failure_reason = MAT_RECOVERY_RETRYABLE;
     try {
       try {
-        if (auto replacement = spatial_audio::recover_mat_pipe(*pipe, deadline, cancelled, [](auto until, const auto &stop) {
-              if (config::audio.mat_source != "objects") spatial_audio::request_mat_manager(until, stop);
+        if (auto replacement = spatial_audio::recover_mat_pipe(*pipe, deadline, cancelled, [&old](auto until, const auto &stop) {
+              old->capture->ensure_ready(spatial_audio::MatSessionSource::Pipe::acquire, until, stop);
             })) {
+          old->capture->verify(*replacement);
           old->source = std::move(replacement);
           BOOST_LOG(info) << "MAT audio recovery acquired a new authenticated source lease";
+        } else {
+          old->capture->ensure_ready(spatial_audio::MatSessionSource::Pipe::reuse, deadline, cancelled);
         }
       } catch (const spatial_audio::MatSourceBlocked &) {
         failure_reason = MAT_RECOVERY_BLOCKED;
@@ -4899,18 +4844,7 @@ namespace stream {
         "MAT recovery new UDP identity timeout");
       spatial_audio::require(peer != session->audio.peer, "MAT recovery reused the old UDP peer");
       spatial_audio::require(!cancelled(), "MAT recovery cancelled");
-      auto next = std::make_shared<spatial_transport::LiveSession>();
-      next->profile = old->profile;
-      next->profile.epoch = prepare.newEpoch;
-      next->recovery_supported = true;
-      next->recovery_selected = session->config.audio.mat_live_recovery;
-      next->ssrc = prepare.ssrc;
-      next->source_cancelled = cancelled;
-      next->reservation = std::move(old->reservation);
-      next->source = std::move(old->source);
-      // RTSP's original profile remains immutable in its launch record.
-      old->report = {};
-      old = std::move(next);
+      old = old->next_generation(prepare.newEpoch, prepare.ssrc, cancelled);
       reset_mat_sender(session, submitted);
       session->audio.peer = peer;
       session->audio.qos.reset();
@@ -4972,9 +4906,7 @@ namespace stream {
     if (session->config.audio.codec == audio::CODEC_MAT_LIVE) {
       // MAT bypasses audio::capture(), which normally raises the capture
       // thread priority. Its pipe reads and 20 ms pacing have the same deadline.
-#ifdef _WIN32
-      spatial_audio::MatDesktopRoute desktop_route;
-#endif
+      const std::chrono::milliseconds mat_send_timeout { config::audio.mat_send_timeout_ms };
       session->audio.mat_log = std::make_unique<mat_log_t>();
       session->audio.mat_buffers.prepare(MAT_LIVE_PACKET);
       platf::adjust_thread_priority(platf::thread_priority_e::critical);
@@ -5030,7 +4962,7 @@ namespace stream {
         const auto acknowledged = [&](uint64_t minimum) {
           session->config.audio.mat_live->diagnostics.stage = "credit";
           const auto began = std::chrono::steady_clock::now();
-          const auto deadline = std::chrono::steady_clock::now() + 60ms;
+          const auto deadline = began + mat_send_timeout;
           const bool ready = session->audio.mat_progress.wait(minimum, deadline, cancelled);
           const auto elapsed = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
           ++credit_samples;
@@ -5065,8 +4997,13 @@ namespace stream {
         const auto wait = [&](std::chrono::nanoseconds delay) {
           if (delay > 0ns) timer->sleep_for(std::min(delay, 10ms + 0ns));
         };
+#ifdef SUNSHINE_MAT_PER_PACKET_PACING
+        constexpr bool per_packet = true;
+#else
+        constexpr bool per_packet = false;
+#endif
         const auto cycles = spatial_transport::live_session(*session->config.audio.mat_live,
-          session->audio.cipher.key.data(), session->audio.cipher.key.size(), emit, wait, cancelled);
+          session->audio.cipher.key.data(), session->audio.cipher.key.size(), emit, wait, cancelled, per_packet, mat_send_timeout);
         acknowledged(submitted);
         report(session->config.audio.mat_live->diagnostics);
         BOOST_LOG(info) << "Native MAT capture ended cleanly: " << cycles << " cycles";

@@ -3,6 +3,7 @@
  * @brief Test src/stream.*
  */
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -11,36 +12,46 @@
 #include <vector>
 
 #include <src/stream.h>
-
-namespace stream {
-  std::vector<uint8_t>
-  concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2);
-}
+#include <src/streaming/video_packet_layout.h>
 
 #include "../tests_common.h"
 
 TEST(ConcatAndInsertTests, ConcatNoInsertionTest) {
-  char b1[] = { 'a', 'b' };
-  char b2[] = { 'c', 'd', 'e' };
-  auto res = stream::concat_and_insert(0, 2, std::string_view { b1, sizeof(b1) }, std::string_view { b2, sizeof(b2) });
+  std::vector<uint8_t> res;
+  streaming::packetize_video_frame(res, 0, 2, "ab", "cde");
   auto expected = std::vector<uint8_t> { 'a', 'b', 'c', 'd', 'e' };
   ASSERT_EQ(res, expected);
 }
 
 TEST(ConcatAndInsertTests, ConcatLargeStrideTest) {
-  char b1[] = { 'a', 'b' };
-  char b2[] = { 'c', 'd', 'e' };
-  auto res = stream::concat_and_insert(1, sizeof(b1) + sizeof(b2) + 1, std::string_view { b1, sizeof(b1) }, std::string_view { b2, sizeof(b2) });
+  std::vector<uint8_t> res;
+  streaming::packetize_video_frame(res, 1, 6, "ab", "cde");
   auto expected = std::vector<uint8_t> { 0, 'a', 'b', 'c', 'd', 'e' };
   ASSERT_EQ(res, expected);
 }
 
 TEST(ConcatAndInsertTests, ConcatSmallStrideTest) {
-  char b1[] = { 'a', 'b' };
-  char b2[] = { 'c', 'd', 'e' };
-  auto res = stream::concat_and_insert(1, 1, std::string_view { b1, sizeof(b1) }, std::string_view { b2, sizeof(b2) });
+  std::vector<uint8_t> res;
+  streaming::packetize_video_frame(res, 1, 1, "ab", "cde");
   auto expected = std::vector<uint8_t> { 0, 'a', 0, 'b', 0, 'c', 0, 'd', 0, 'e' };
   ASSERT_EQ(res, expected);
+}
+
+TEST(ConcatAndInsertTests, ClearsReusedHeadersAcrossFrameSizesAndFormats) {
+  std::vector<uint8_t> frame;
+  streaming::packetize_video_frame(frame, 2, 3, "abcde", "12345");
+  EXPECT_EQ(frame, (std::vector<uint8_t> { 0, 0, 'a', 'b', 'c', 0, 0, 'd', 'e', '1',
+                                           0, 0, '2', '3', '4', 0, 0, '5' }));
+  const auto *storage = frame.data();
+  std::fill(frame.begin(), frame.end(), 0xa5);
+  // PyroWave supplies its own framing and can follow a legacy frame on the same sender.
+  streaming::packetize_video_frame(frame, 2, 2, {}, "ABCD");
+  EXPECT_EQ(frame.data(), storage);
+  EXPECT_EQ(frame, (std::vector<uint8_t> { 0, 0, 'A', 'B', 0, 0, 'C', 'D' }));
+  streaming::packetize_video_frame(frame, 2, 2, "xyz", {});
+  EXPECT_EQ(frame, (std::vector<uint8_t> { 0, 0, 'x', 'y', 0, 0, 'z' }));
+  streaming::packetize_video_frame(frame, 2, 2, {}, {});
+  EXPECT_TRUE(frame.empty());
 }
 
 TEST(VideoRtpTimestampTests, UsesNinetyKilohertzClock) {

@@ -1,12 +1,14 @@
 #pragma once
+#include "encoded_audio_source.h"
 #include "mat_installation.h"
-#include "../audio_devices.h"
+#include "mat_desktop_endpoint.h"
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <shellapi.h>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 #include <wtsapi32.h>
 
 namespace spatial_audio {
@@ -16,8 +18,9 @@ namespace spatial_audio {
       std::mutex mutex;
       HANDLE stop = nullptr, process = nullptr;
       HANDLE objects_active = nullptr;
-      std::string desktop_endpoint;
+      std::shared_ptr<MatDesktopEndpoint> desktop;
       std::string error;
+      bool encoder_missing = false;
       ~State() {
         if (process) CloseHandle(process);
         if (stop) CloseHandle(stop);
@@ -57,26 +60,16 @@ namespace spatial_audio {
   public:
     ~MatCaptureProcess() { stop(); }
     void
-    start(const std::string &desktop_sink) {
+    start() {
       if (state_.load()) return;
       auto state = std::make_shared<State>();
       try {
-        if (!desktop_sink.empty()) {
-          std::vector<audio_devices::endpoint_t> devices;
-          audio_devices::enumerate_endpoints(devices);
-          for (const auto &d : devices) {
-            const auto matches = [&](const std::string &s) { return _stricmp(s.c_str(), desktop_sink.c_str()) == 0; };
-            if (d.flow == audio_devices::flow_e::render && d.state == "active" &&
-                audio_devices::classify_virtual(d) == audio_devices::virtual_kind::steam_streaming &&
-                (matches(d.id) || matches(d.name) || matches(d.adapter) || matches(d.description)) &&
-                audio_devices::looks_like_endpoint_id(d.id)) {
-              state->desktop_endpoint = d.id;
-              break;
-            }
-          }
-        }
         const auto host = std::filesystem::path(native_mat_guard::image(GetCurrentProcess()));
         const auto image = host.parent_path() / L"tools/mat-capture/sunshine-plugin-mat-capture.exe";
+        if (!std::filesystem::exists(image)) {
+          state->encoder_missing = true;
+          throw std::runtime_error("The installed Sunshine MAT capture component is missing.");
+        }
         if (!mat_installed_image(image)) throw std::runtime_error("MAT capture is missing or outside a protected installation. Reinstall Sunshine.");
         const auto user = session_user();
         if (user.empty()) throw std::runtime_error("MAT cannot identify the signed-in Windows user.");
@@ -93,13 +86,14 @@ namespace spatial_audio {
         SECURITY_ATTRIBUTES sa { sizeof(sa), acl, FALSE };
         state->stop = CreateEventW(&sa, TRUE, FALSE, event.c_str());
         const auto error = GetLastError();
-        if (!state->desktop_endpoint.empty()) state->objects_active = CreateEventW(&sa, TRUE, FALSE, (event + L"-objects").c_str());
+        state->objects_active = CreateEventW(&sa, TRUE, FALSE, (event + L"-objects").c_str());
         LocalFree(acl);
         if (!state->stop || error == ERROR_ALREADY_EXISTS) throw std::runtime_error("MAT stop event creation failed.");
-        if (!state->desktop_endpoint.empty() && !state->objects_active) throw std::runtime_error("MAT audio source status event failed.");
+        if (!state->objects_active) throw std::runtime_error("MAT audio source status event failed.");
+        state->desktop = std::make_shared<MatDesktopEndpoint>(event, true);
         std::wstring args = L"--automatic " + std::to_wstring(GetCurrentProcessId()) + L" " +
                                   std::to_wstring(native_mat_guard::created(GetCurrentProcess())) + L" " + event + L" " + user;
-        if (!state->desktop_endpoint.empty()) args += L" " + std::wstring(state->desktop_endpoint.begin(), state->desktop_endpoint.end());
+        args += L" session-endpoint";
         // UAC must not block the web UI or streaming server. The child checks
         // both the exact owner process and this stop event before attaching.
         std::thread([state, image, args] {
@@ -153,11 +147,15 @@ namespace spatial_audio {
     }
     std::string desktop_endpoint() const {
       const auto state = state_.load();
-      return state ? state->desktop_endpoint : std::string{};
+      return state && state->desktop ? state->desktop->active() : std::string{};
+    }
+    std::shared_ptr<MatDesktopEndpoint> desktop_selection() const {
+      const auto state = state_.load();
+      return state ? state->desktop : nullptr;
     }
     bool has_object_audio() const {
       const auto state = state_.load();
-      return state && (!state->objects_active || WaitForSingleObject(state->objects_active, 0) == WAIT_OBJECT_0);
+      return state && state->objects_active && WaitForSingleObject(state->objects_active, 0) == WAIT_OBJECT_0;
     }
     bool owns_publisher(uint32_t pid, uint64_t created) const {
       const auto state = state_.load();
@@ -166,18 +164,26 @@ namespace spatial_audio {
       return state->process && WaitForSingleObject(state->process, 0) == WAIT_TIMEOUT &&
              GetProcessId(state->process) == pid && native_mat_guard::created(state->process) == created;
     }
-    std::string
-    error() const {
+    struct Failure {
+      std::string message;
+      MatEncoderFailure encoder = MatEncoderFailure::none;
+    };
+    Failure failure() const {
       const auto state = state_.load();
       if (!state) return {};
       std::lock_guard lock(state->mutex);
-      if (!state->error.empty()) return state->error;
+      if (!state->error.empty()) return {state->error, state->encoder_missing ? MatEncoderFailure::missing : MatEncoderFailure::none};
       if (state->process && WaitForSingleObject(state->process, 0) == WAIT_OBJECT_0) {
         DWORD code = 1;
-        GetExitCodeProcess(state->process, &code);
-        if (code == 4) return "MAT cannot identify a single Windows audio engine on this setup.";
-        return code == 3 ? "This Windows audio engine or Dolby Access version is not supported for MAT." :
-                           "MAT capture stopped (code " + std::to_string(code) + "). Check the audio engine and apply the MAT setting again to retry.";
+        if (!GetExitCodeProcess(state->process, &code))
+          return {"MAT capture exit status unavailable (Windows error " + std::to_string(GetLastError()) + ")."};
+        if (code == 4) return {"MAT cannot identify a single Windows audio engine on this setup."};
+        if (code == 3) return {"This Windows audio engine or Dolby Access version is not supported for MAT.", MatEncoderFailure::incompatible};
+        if (code == 1 && state->desktop) {
+          const auto first = state->desktop->reported_error();
+          if (!first.empty()) return {"MAT capture stopped (code 1): " + first};
+        }
+        return {"MAT capture stopped (code " + std::to_string(code) + ")."};
       }
       return {};
     }

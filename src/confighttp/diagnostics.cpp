@@ -680,6 +680,8 @@ namespace confighttp::diagnostics {
       std::string state = snapshot.state();
       json output {
         { "state", state }, { "last_error", snapshot.last_error },
+        { "configured_source", config::audio.mat_source }, { "active_input", "" },
+        { "recent_error", snapshot.recent_error }, { "recent_error_stage", snapshot.recent_error_stage },
         { "source", snapshot.leases && !snapshot.source.empty() ? snapshot.source : config::audio.mat_source },
         { "source_state", "unobserved" }, { "source_error", "" },
         { "endpoint", snapshot.leases ? snapshot.endpoint : "" },
@@ -725,7 +727,9 @@ namespace confighttp::diagnostics {
             if (process) CloseHandle(process);
             const auto source = manager.value("source", "bed");
             const bool fresh = alive && updated <= now && now - updated < 5000;
-            const bool matched = fresh && (snapshot.leases ?
+            const bool applied_here = manager.value("applied_host_pid", DWORD {}) == GetCurrentProcessId() &&
+              manager.value("applied_host_created", uint64_t {}) == native_mat_guard::created(GetCurrentProcess());
+            const bool matched = fresh && applied_here && (snapshot.leases ?
               spatial_audio::mat_live_status.identify_source(
                 manager.at("publisher_pid").get<uint32_t>(), manager.at("publisher_created").get<uint64_t>(),
                 manager.at("engine_pid").get<uint32_t>(), manager.at("engine_created").get<uint64_t>(),
@@ -735,7 +739,9 @@ namespace confighttp::diagnostics {
               output["source_state"] = manager.at("state");
               output["source_error"] = manager.at("last_error");
               output["endpoint"] = manager.at("endpoint");
-              output["endpoint_confirmed"] = true;
+              output["endpoint_confirmed"] = !manager.at("endpoint").get<std::string>().empty() &&
+                (snapshot.leases || manager.at("state") == "ready");
+              if (snapshot.running) output["active_input"] = source;
               output["publisher_pid"] = manager.at("publisher_pid");
               output["engine_pid"] = manager.at("engine_pid");
               // The publisher can remain ready after a failed stream. Keep
@@ -743,30 +749,40 @@ namespace confighttp::diagnostics {
               if (snapshot.last_error.empty()) output["last_error"] = manager.at("last_error");
               if (!snapshot.leases) state = manager.at("state").get<std::string>();
             }
-            else if (!snapshot.leases) state = "stopped";
+            else if (!snapshot.leases) {
+              state = fresh && !applied_here ? "waiting_host" : "stopped";
+              output["source_state"] = state;
+            }
           }
           catch (const std::exception &) {
             if (!snapshot.leases) state = "unobserved";
           }
         }
       }
-      const auto reads = snapshot.timings.find("pipe_read");
       const bool object_publisher = snapshot.leases &&
           spatial_audio::mat_capture_process.owns_publisher(snapshot.publisher_pid, snapshot.publisher_created);
-      const bool desktop_switching = object_publisher && !spatial_audio::mat_capture_process.desktop_endpoint().empty();
-      // The switching publisher reports the current input directly. Pipe timing
-      // totals are published in batches, several seconds after audio starts.
-      const bool object_audio = snapshot.running && object_publisher && spatial_audio::mat_capture_process.has_object_audio() &&
-          (desktop_switching || (reads != snapshot.timings.end() && reads->second.samples));
+      const auto desktop_endpoint = object_publisher ? spatial_audio::mat_capture_process.desktop_endpoint() : std::string {};
+      const bool desktop_switching = !desktop_endpoint.empty();
+      const bool object_audio = snapshot.running && desktop_switching && spatial_audio::mat_capture_process.has_object_audio();
+      if (config::audio.mat_source == "objects") output["object_endpoint_identity"] = false;
       output["objects_observed"] = object_audio;
+      if (object_audio) output["active_input"] = "objects";
       if (desktop_switching) {
         output["source"] = object_audio ? "objects" : "bed";
+        if (snapshot.running) {
+          output["active_input"] = output["source"];
+          output["endpoint"] = desktop_endpoint;
+          output["endpoint_confirmed"] = true;
+          output["source_state"] = "streaming";
+        }
       }
       if (config::audio.mat_source == "objects" && !snapshot.leases) {
-        const auto error = spatial_audio::mat_capture_process.error();
+        const auto error = spatial_audio::mat_capture_process.failure().message;
         if (!error.empty()) {
           state = "error";
           output["last_error"] = error;
+          output["source_state"] = "error";
+          output["source_error"] = error;
         }
       }
 #endif

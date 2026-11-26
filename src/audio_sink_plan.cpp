@@ -8,13 +8,6 @@
 #include <cstdlib>
 
 namespace audio_sink_plan {
-  virtual_target_e
-  choose_virtual_target(const std::string &virtual_sink, const std::string &audio_sink, bool audio_sink_is_virtual) {
-    if (!virtual_sink.empty()) return virtual_target_e::virtual_sink;
-    if (!audio_sink.empty() && audio_sink_is_virtual) return virtual_target_e::audio_sink;
-    return virtual_target_e::steam_streaming;
-  }
-
   std::vector<int>
   layout_ladder(int stream_channels) {
     // 7.1.4 is the widest layout the host knows; every narrower one is the leading part of the wider one, so a capture in a

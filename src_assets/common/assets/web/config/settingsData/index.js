@@ -20,6 +20,7 @@ export const homesOf = (key) => matKeys.includes(key) ? [] : sharedHomesOf(key)
 export const homeOf = (key) => homesOf(key)[0] || null
 const matMeta = {
   mat_source: { tier: 3, control: 'seg', def: 'objects' },
+  mat_send_timeout_ms: { tier: 3, control: 'sheet', def: 80 },
 }
 export const SETTING_META = Object.freeze({ ...sharedMeta, ...matMeta })
 

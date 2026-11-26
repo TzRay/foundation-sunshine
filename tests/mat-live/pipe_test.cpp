@@ -29,7 +29,7 @@ namespace spatial_audio {
 }
 #define mat_auto_pipe mat_test_auto_pipe
 #include "../../src/spatial_audio/native_mat_pipe_source.h"
-#include "../../tools/sonic-mat-live/bed_route_state.h"
+#include "../../src/platform/windows/audio_route_state.h"
 #include "../../tools/sonic-mat-live/automatic_capture.h"
 #include <atomic>
 #include <iostream>
@@ -90,12 +90,97 @@ SourcePrepareBudget(bool cancel) {
   } catch (const std::exception &e) { error = e.what(); }
   CloseHandle(pipe);
   const auto elapsed = std::chrono::steady_clock::now() - began;
-  CheckPipe(source.state() == spatial_audio::State::fault && error == "MAT pipe I/O timeout/cancel" &&
+  CheckPipe(source.state() == spatial_audio::State::fault && error == (cancel ?
+      "MAT pipe read: cancelled (Win32 995)" : "MAT pipe read: timed out (Win32 1460)") &&
       elapsed >= (cancel ? 50ms : 80ms) && elapsed < 1s && source.can_reprepare() == !cancel,
     "Preparation deadline/cancellation classification or shared budget");
   std::cout << "PREPARE_BUDGET cancel=" << cancel << " retryable=" << source.can_reprepare()
             << " elapsedMs=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << '\n';
 }
+static void
+SourceConnectDiagnostics() {
+  using namespace std::chrono_literals;
+  const auto pipe_name = L"\\\\.\\pipe\\SunshineMatLive-connect-test-" + std::to_wstring(GetCurrentProcessId());
+  const auto verify = [&](const char *expected) {
+    spatial_audio::NativeMatPipeSource source;
+    std::string message;
+    try {
+      source.prepare(fs::path(pipe_name).string(), fs::path(native_mat_guard::image(GetCurrentProcess())).string(),
+        false, 1000, std::chrono::steady_clock::now() + 40ms);
+    } catch (const std::exception &e) { message = e.what(); }
+    CheckPipe(source.can_reprepare() && message == expected &&
+        spatial_audio::mat_live_status.snapshot().recent_error_stage == "pipe_connect", "Unclassified capture pipe failure");
+    std::cout << "SOURCE_CONNECT " << message << "\n";
+  };
+  verify("MAT pipe open: capture pipe has not been published (Win32 2)");
+  HANDLE server = CreateNamedPipeW(pipe_name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+    1, 4096, 4096, 0, nullptr);
+  CheckPipe(server != INVALID_HANDLE_VALUE, "Create busy test pipe");
+  HANDLE owner = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+  CheckPipe(owner != INVALID_HANDLE_VALUE, "Lease busy test pipe");
+  verify("MAT pipe open: all capture pipe instances are in use (Win32 231)");
+  CloseHandle(owner);
+  CloseHandle(server);
+
+  server = CreateNamedPipeW(pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+    1, 4096, 4096, 0, nullptr);
+  CheckPipe(server != INVALID_HANDLE_VALUE, "Create disconnect test pipe");
+  HANDLE connect_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  CheckPipe(connect_event != nullptr, "Create disconnect test event");
+  bool received_command = false;
+  std::thread peer([&] {
+    OVERLAPPED connection {};
+    connection.hEvent = connect_event;
+    bool connected = ConnectNamedPipe(server, &connection) != FALSE;
+    if (!connected) {
+      const auto code = GetLastError();
+      if (code == ERROR_IO_PENDING) {
+        if (WaitForSingleObject(connect_event, 1500) != WAIT_OBJECT_0) CancelIoEx(server, &connection);
+        DWORD transferred = 0;
+        connected = GetOverlappedResult(server, &connection, &transferred, TRUE) != FALSE;
+      } else connected = code == ERROR_PIPE_CONNECTED;
+    }
+    char command[8] {};
+    mat_capture::PipeIo reader;
+    received_command = connected && reader.transfer(server, command, sizeof(command), false, 1500) &&
+      memcmp(command, "MCAPOPEN", sizeof(command)) == 0;
+    CloseHandle(server);
+  });
+  spatial_audio::NativeMatPipeSource source;
+  std::string message;
+  try {
+    source.prepare(fs::path(pipe_name).string(), fs::path(native_mat_guard::image(GetCurrentProcess())).string());
+  } catch (const std::exception &e) { message = e.what(); }
+  peer.join();
+  CloseHandle(connect_event);
+  CheckPipe(received_command && source.can_reprepare() && message.starts_with("MAT pipe read: publisher disconnected (Win32 ") &&
+    spatial_audio::mat_live_status.snapshot().recent_error_stage == "pipe_handshake", "Unclassified handshake disconnect");
+  std::cout << "SOURCE_HANDSHAKE " << message << '\n';
+}
+static void
+SourceOwnerDiagnostics() {
+  const auto image = native_mat_guard::image(GetCurrentProcess());
+  const auto name = L"Local\\SunshineMatStartupFailure-" + std::to_wstring(GetCurrentProcessId());
+  spatial_audio::MatDesktopEndpoint desktop(name, true);
+  auto command = L"\"" + image + L"\" --exit-one " + name;
+  STARTUPINFOW startup {sizeof(startup)};
+  PROCESS_INFORMATION child {};
+  CheckPipe(CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child),
+    "Start diagnostic child");
+  CloseHandle(child.hThread);
+  const auto exit = WaitForSingleObject(child.hProcess, 3000);
+  const auto message = spatial_audio::mat_pipe_owner_error(child.hProcess, child.dwProcessId, "publisher", true);
+  const auto query_only = spatial_audio::mat_pipe_owner_error(child.hProcess, child.dwProcessId, "audio engine", false);
+  CloseHandle(child.hProcess);
+  CheckPipe(desktop.reported_error() == "test audio source initialization failed",
+    "A startup failure before endpoint selection lost its first error on process exit");
+  CheckPipe(exit == WAIT_OBJECT_0 && message == "publisher PID " + std::to_string(child.dwProcessId) + " exited with code 1" &&
+      query_only == "audio engine PID " + std::to_string(child.dwProcessId) + " exited with code 1" &&
+      spatial_audio::mat_pipe_owner_error(GetCurrentProcess(), GetCurrentProcessId(), "publisher", true).empty(),
+    "Lost process identity or exit code in pipe diagnostics");
+  std::cout << "SOURCE_OWNER " << message << '\n';
+}
+
 static void
 StatusIdentityAndFirstError() {
   spatial_audio::MatLiveStatus status;
@@ -122,6 +207,8 @@ StatusIdentityAndFirstError() {
   CheckPipe(!status.identify_source(12, 100, 34, 200, "native", "stale", first.lease_generation),
     "A status poll from an old lease identified a reconnected lease");
   const auto reconnected = status.snapshot();
+  CheckPipe(reconnected.recent_error == "Secondary session exit" && reconnected.recent_error_stage == "pacing",
+    "A successful reconnect hid the latest failure");
   CheckPipe(reconnected.first_error.empty() && reconnected.first_error_stage.empty() && !reconnected.error_count &&
       reconnected.endpoint.empty() && reconnected.timings.empty() && reconnected.lease_generation != first.lease_generation,
     "New lease retained old source/error/timings");
@@ -235,7 +322,8 @@ AutomaticLifetime() {
   CheckPipe(!spatial_audio::mat_installed_image(native_mat_guard::image(GetCurrentProcess())), "Uninstalled test image trusted");
   spatial_audio::MatCaptureProcess missing;
   missing.start();
-  CheckPipe(!missing.error().empty(), "Uninstalled capture did not report an error");
+  CheckPipe(missing.failure().encoder == spatial_audio::MatEncoderFailure::missing,
+    "Uninstalled capture did not report the missing encoder capability");
   missing.stop();
 }
 static void
@@ -623,7 +711,8 @@ Restart(unsigned mode) {
   mat_capture::Descriptor descriptor { mat_capture::native_object_source, GetCurrentProcessId(), GetCurrentProcessId(), 1, 1, 7, 42, 10000000 };
   std::array<std::wstring, 3> defaults { L"console-original", L"media-original", L"communications-original" };
   const auto original = defaults;
-  sonic_live::BedRouteState route;
+  audio_route::BedRouteState route;
+  constexpr audio_route::RouteOwner owner {1, 1, 1};
   std::atomic<unsigned> starts = 0, restores = 0;
   std::string serverError;
   HANDLE client = INVALID_HANDLE_VALUE;
@@ -632,8 +721,9 @@ Restart(unsigned mode) {
       Serve(shared, name, descriptor, [&](bool opening) {
         const auto read = [&](int role) { return defaults[role]; };
         const auto write = [&](int role, const std::wstring &endpoint) { defaults[role] = endpoint; };
-        if (opening) { route.start(L"capture", read, write); ++starts; }
-        else { route.restore(read, write, [](int, const char *) {}); ++restores; }
+        const auto save = [](const auto &) {};
+        if (opening) { route.take(owner, L"capture", read, write, save); ++starts; }
+        else { route.release(owner, read, write, save, [](int, const char *) {}); ++restores; }
       });
     }
     catch (const std::exception &e) { serverError = e.what(); }
@@ -712,7 +802,7 @@ Restart(unsigned mode) {
   Broken(shared, "Restart fixture stopped");
   server.join();
   if (failure) std::rethrow_exception(failure);
-  CheckPipe(serverError.empty() && starts == 1 && restores == 1 && defaults == original && !route.active(),
+  CheckPipe(serverError.empty() && starts == 1 && restores == 1 && defaults == original && !route.owner.pid,
     "Restart/cancel did not restore the original three-role snapshot exactly once");
 }
 static void
@@ -818,11 +908,25 @@ RejectNativePeer(unsigned mode) {
 }
 int
 main(int argc, char **argv) {
+  if (argc == 3 && std::string_view(argv[1]) == "--exit-one") {
+    spatial_audio::MatDesktopEndpoint desktop(fs::path(argv[2]).wstring(), false);
+    desktop.capture_stopped("test audio source initialization failed");
+    desktop.capture_stopped("test teardown");
+    return 1;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--exit-one") return 1;
   if (argc == 2 && std::string(argv[1]) == "--owner-child") {
     Sleep(200);
     return 0;
   }
   try {
+    SourceConnectDiagnostics();
+    SourceOwnerDiagnostics();
+    if (argc == 2 && std::string_view(argv[1]) == "--source-diagnostics") {
+      SourcePrepareBudget(false);
+      SourcePrepareBudget(true);
+      return 0;
+    }
     SerialIoReuse();
     StatusIdentityAndFirstError();
     DrainClock();

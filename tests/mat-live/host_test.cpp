@@ -229,6 +229,8 @@ BackgroundContracts() {
   Check(recovery.wait_background([&] { return recovery.receive_background(resume); }, [] { return false; }));
   Check(recovery.take_background_reply()->verb == MAT_BG_RESUMING);
   recovery.fail(MAT_RECOVERY_BLOCKED);
+  Check(recovery.take_background_reply()->verb == MAT_BG_BLOCKED);
+  Check(recovery.receive_background(resume) && recovery.take_background_reply()->verb == MAT_BG_BLOCKED);
   request.serial = 5;
   Check(recovery.receive_background(request));
   Check(recovery.take_background_reply()->verb == MAT_BG_BLOCKED);

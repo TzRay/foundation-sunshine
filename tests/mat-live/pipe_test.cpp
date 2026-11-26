@@ -408,6 +408,7 @@ Run(unsigned mode) {
     Sleep(100);
     uint64_t next = 0, last = 0;
     spatial_audio::Frame frame;
+    std::vector<uint8_t> scratch;
     bool ackAttempted = false, ended = false;
     auto io = [&](void *data, size_t n, bool writing) {
       if (writing) {
@@ -417,9 +418,9 @@ Run(unsigned mode) {
       }
       CheckPipe(Io(client, data, (DWORD) n, writing, 2000), "Tail pipe I/O");
     };
-    CheckPipe(mat_capture::read_record(io, next, last, 7, 42, frame) == spatial_audio::Read::frame && next == 1 && frame.epoch == 7 && frame.domain == 42 && std::equal(frame.bytes.begin(), frame.bytes.end(), cycle.bytes.begin()), "Production reader final cycle");
+    CheckPipe(mat_capture::read_record(io, next, last, 7, 42, frame, scratch) == spatial_audio::Read::frame && next == 1 && frame.epoch == 7 && frame.domain == 42 && std::equal(frame.bytes.begin(), frame.bytes.end(), cycle.bytes.begin()), "Production reader final cycle");
     try {
-      ended = mat_capture::read_record(io, next, last, 7, 42, frame) == spatial_audio::Read::ended;
+      ended = mat_capture::read_record(io, next, last, 7, 42, frame, scratch) == spatial_audio::Read::ended;
     }
     catch (...) {
       if (mode != 2) throw;
@@ -630,7 +631,8 @@ Reconnect(bool sourceFailure) {
   };
   const auto cycle = [](uint8_t tag) {Cycle c{};memcpy(c.bytes.data(),"\x72\xf8\x1f\x4e\x16\x00\x02\x00",8);c.bytes[8]=tag;c.qpc=Qpc();return c; };
   const auto enqueue = [&](const Cycle &c, bool end) {std::lock_guard lock(shared.mutex);shared.queue.push_back(c);shared.last_cycle=GetTickCount64();shared.ended=end;shared.changed.notify_all(); };
-  const auto read = [&](uint64_t &next, uint64_t &last, spatial_audio::Frame &frame) { return mat_capture::read_record([&](void *p, size_t n, bool writing) { CheckPipe(Io(client, p, (DWORD) n, writing, 2000), "Reconnect record I/O"); }, next, last, 7, 42, frame); };
+  std::vector<uint8_t> scratch;
+  const auto read = [&](uint64_t &next, uint64_t &last, spatial_audio::Frame &frame) { return mat_capture::read_record([&](void *p, size_t n, bool writing) { CheckPipe(Io(client, p, (DWORD) n, writing, 2000), "Reconnect record I/O"); }, next, last, 7, 42, frame, scratch); };
   try {
     // An already leased publisher can also belong to a different host process.
     open();
@@ -769,7 +771,8 @@ Restart(unsigned mode) {
     enqueue(0x11);
     uint64_t next = 0, last = 0;
     spatial_audio::Frame frame;
-    CheckPipe(mat_capture::read_record(io, next, last, 7, 42, frame) == spatial_audio::Read::frame && next == 1,
+    std::vector<uint8_t> scratch;
+    CheckPipe(mat_capture::read_record(io, next, last, 7, 42, frame, scratch) == spatial_audio::Read::frame && next == 1,
       "Restart initial generation");
     enqueue(0x22); // May already be buffered; the barrier must consume it.
     if (mode == 2) Broken(shared, "Controlled damaged source");
@@ -791,7 +794,7 @@ Restart(unsigned mode) {
       if (mode != 3) {
         play();
         enqueue(0x33);
-        CheckPipe(mat_capture::read_record(io, next, last, 7, 42, frame) == spatial_audio::Read::frame &&
+        CheckPipe(mat_capture::read_record(io, next, last, 7, 42, frame, scratch) == spatial_audio::Read::frame &&
             frame.sequence == 0 && next == 1 && frame.bytes[8] == 0x33,
           "Restart crossed generation bytes/counter");
       }
@@ -975,9 +978,10 @@ main(int argc, char **argv) {
       spatial_audio::Frame frame;
       mat_capture::encode_record(record, mode == 2 ? mat_capture::error_kind : mat_capture::end_kind, next, 1, nullptr, 0);
       if (mode == 1) record[28] ^= 1;
+      std::vector<uint8_t> scratch;
       bool wrote = false, failed = false;
       try {
-        mat_capture::read_record([&](void *p, size_t n, bool writing) {if(writing)wrote=true;else {CheckPipe(n==sizeof(record),"Control read size");memcpy(p,record,n);} }, next, last, 7, 42, frame);
+        mat_capture::read_record([&](void *p, size_t n, bool writing) {if(writing)wrote=true;else {CheckPipe(n==sizeof(record),"Control read size");memcpy(p,record,n);} }, next, last, 7, 42, frame, scratch);
       }
       catch (...) {
         failed = true;

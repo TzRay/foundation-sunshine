@@ -71,6 +71,8 @@ if (MAT_BUILD_TOOLS)
 endif ()
 
 if (BUILD_TESTING)
+    add_executable(mat_cycle_buffer_tests "${root}/tests/mat-live/cycle_buffer_test.cpp")
+    add_test(NAME mat_cycle_buffer COMMAND mat_cycle_buffer_tests)
     add_executable(mat_manager_tests mat_manager_test.cpp)
     target_link_libraries(mat_manager_tests PRIVATE ole32 oleaut32 taskschd)
     add_test(NAME mat_manager COMMAND mat_manager_tests)

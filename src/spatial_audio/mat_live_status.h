@@ -8,6 +8,11 @@
 #include <string>
 
 namespace spatial_audio {
+  struct MatPipeTiming {
+    uint32_t publisher;
+    uint64_t epoch, cycles, samples, max_us, over_10ms, over_60ms, age_us;
+    bool final;
+  };
   class MatLiveStatus {
     static uint64_t
     now_ms() {

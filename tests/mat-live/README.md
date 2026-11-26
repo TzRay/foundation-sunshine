@@ -11,7 +11,7 @@ streaming session:
   drain. A virtual clock drives 500 cycles with arrival jitter; accepted, written
   and consumed bytes must have identical SHA256. No MAT decoder is simulated.
 - The independent `MAT software regressions` job builds the bundled runtime and
-  runs eight CTests from `tools/sonic-mat-live`, plus operator package/identity/deployment
+  runs the CTests registered by `tools/sonic-mat-live/CMakeLists.txt`, plus operator package/identity/deployment
   checks. Automatic ownership/stop and ACL checks reuse the pipe suite; packaging
   stages files and checks the publisher's embedded DLL identities without installing.
 - Existing RTSP lease and Web UI tests cover the lease expiry and status UI.
@@ -21,8 +21,17 @@ Run the same callback/IPC/pipe checks locally:
 ```powershell
 ./tools/sonic-mat-live/build.ps1 -Output ./build/mat-smoke-new
 ./tools/sonic-mat-live/test-manage-live.ps1 -Output ./build/mat-operator-new
+ctest --test-dir ./build/mat-smoke-new -C Release -N
+ctest --test-dir ./build/mat-smoke-new -C Release -R '^mat_(cycle_buffer|pipe|manager)$' --output-on-failure
 ctest --test-dir <host-build> -R '^mat_(live_(host|crypto)|mock_output)_tests$' --output-on-failure
 ```
+
+`mat_cycle_buffer` checks bytes and allocations for the 61,440-byte record and
+ring reader. `mat_pipe` adds real named-pipe fragmentation, cancellation and
+reconnect. `mat_manager` uses private test names for the acknowledgement and
+endpoint-selection checks. Keep per-run timing output and traces in the
+chosen build directory. The protected manifests used for service maintenance
+come from the release approval process described in the [capture guide](../../tools/sonic-mat-live/README.md).
 
 ## Extended software integration (manual)
 

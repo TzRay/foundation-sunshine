@@ -46,8 +46,12 @@ PluginRate(HANDLE engine, uint64_t renderer) {
   float rate = 0;
   SIZE_T got = 0;
   require(ReadProcessMemory(engine, (void *) (renderer + 0x18), &status, sizeof(status), &got) && got == sizeof(status) && status, "Plugin status identity");
-  require(ReadProcessMemory(engine, (void *) (status + 0x108), &rate, sizeof(rate), &got) && got == sizeof(rate) && rate == 48000.f, "Plugin native input rate must be observed 48kHz");
-  return 48000;
+  require(ReadProcessMemory(engine, (void *) (status + 0x108), &rate, sizeof(rate), &got) && got == sizeof(rate), "Plugin native input rate unavailable");
+  // DomainBegin is broadcast for every renderer. Only the selected bridge
+  // requires 48 kHz. Desktop input can keep sending PCM for other formats.
+  if (rate == 48000.f) return 48000;
+  printf("PLUGIN_FORMAT unsupportedRate=%g\n", double(rate));
+  return 0;
 }
 int
 wmain(int argc, wchar_t **argv) {

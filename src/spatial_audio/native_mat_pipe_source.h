@@ -38,6 +38,7 @@ namespace spatial_audio {
   class NativeMatPipeSource final: public EncodedAudioSource {
     HANDLE pipe_ = INVALID_HANDLE_VALUE, publisher_ = nullptr, engine_ = nullptr;
     mat_capture::PipeIo pipe_io_;
+    std::vector<uint8_t> scratch_;
     mat_capture::Descriptor native_ {};
     State state_ = State::preparing;
     uint64_t next_ = 0, last_qpc_ = 0;
@@ -62,16 +63,13 @@ namespace spatial_audio {
       try {
         mat_live_status.record_timing("pipe_read", read_timing_.samples, read_timing_.max_us, read_timing_.over_10ms, read_timing_.over_60ms);
         mat_live_status.record_timing("pipe_source_age", age_timing_.samples, age_timing_.max_us, age_timing_.over_10ms, age_timing_.over_60ms);
+        if (report_timing) report_timing({native_.publisher_pid, native_.epoch, next_, read_timing_.samples,
+          read_timing_.max_us, read_timing_.over_10ms, read_timing_.over_60ms, age_timing_.max_us, final});
       }
       catch (...) {
         // Reporting also runs during stop/destruction. A diagnostic snapshot
         // allocation must not turn normal lease cleanup into termination.
       }
-      fprintf(stdout, "MAT_PIPE_TIMING publisher=%lu sourceEpoch=%llu cycles=%llu samples=%llu readMaxUs=%llu readOver10Ms=%llu readOver60Ms=%llu sourceAgeMaxUs=%llu final=%u\n",
-        static_cast<unsigned long>(native_.publisher_pid), static_cast<unsigned long long>(native_.epoch),
-        static_cast<unsigned long long>(next_), static_cast<unsigned long long>(read_timing_.samples),
-        static_cast<unsigned long long>(read_timing_.max_us), static_cast<unsigned long long>(read_timing_.over_10ms),
-        static_cast<unsigned long long>(read_timing_.over_60ms), static_cast<unsigned long long>(age_timing_.max_us), unsigned(final));
       read_timing_ = {};
       age_timing_ = {};
       reported_ = now;
@@ -152,6 +150,7 @@ namespace spatial_audio {
 
   public:
     NativeMatPipeSource() = default;
+    std::function<void(const MatPipeTiming &)> report_timing;
     NativeMatPipeSource(const NativeMatPipeSource &) = delete;
     NativeMatPipeSource &
     operator=(const NativeMatPipeSource &) = delete;
@@ -352,7 +351,7 @@ namespace spatial_audio {
         auto status = mat_capture::read_record([this, &stage](void *p, size_t n, bool writing) {
           stage = writing ? "pipe_end_ack" : n == mat_capture::record_bytes ? "pipe_header" : "pipe_payload";
           io(p, (DWORD) n, writing);
-        }, next_, last_qpc_, native_.epoch, native_.encoder, out);
+        }, next_, last_qpc_, native_.epoch, native_.encoder, out, scratch_);
         observe(read_timing_, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
         if (status == Read::frame) {
           LARGE_INTEGER now {};

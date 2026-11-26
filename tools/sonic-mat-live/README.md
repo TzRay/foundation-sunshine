@@ -116,7 +116,8 @@ MinHook at `c3fcafdc10146beb5919319d0683e44e3c30d537`:
 ./tools/sonic-mat-live/build.ps1 -Output ./build/mat-capture-new
 ```
 
-The build and CI share twelve CTests: capture options, object bridge, static-bed
+The build and CI share the suite listed by `ctest --test-dir ./build/mat-capture-new -C Release -N`.
+It covers capture options, object bridge, static-bed
 mapping, route ownership, component compatibility, paired callbacks, dynamic-only
 and 12 static + 2 dynamic IPC, source-clock IPC, private pipe lifecycle, native
 output binding/restoration, and byte-preserving native relay.
@@ -154,8 +155,9 @@ that capture while the source is still active, before closing the source.
 The host verifies the elevated publisher, protected deployment location and
 executable content hash before exchanging capture commands.
 There is no UAC, endpoint change, installed-host edit, automatic restart or retry.
-Preflight/Start require only `build.json` and its three runtime files: the plugin
-publisher, plugin tap and native worker. The manifest contains their required
+The standalone Preflight and Start commands read `build.json` and verify four
+runtime files: the audio route helper, plugin publisher, plugin tap and native
+worker. The build manifest contains their required
 content hashes; source trees, documentation and test executables are not runtime prerequisites.
 Start deploys below Program Files and rejects untrusted owners, writable ACLs
 or reparse points on the deployment path/files; it never repairs an existing ACL.

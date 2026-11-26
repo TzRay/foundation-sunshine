@@ -11,7 +11,6 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <moonlight-common-c/src/Limelight-internal.h>
-#include <moonlight-common-c/src/Rtsp.h>
 }
 
 // standard includes
@@ -48,7 +47,7 @@ extern "C" {
 #include "pyrowave/packet.h"
 #include "pyrowave/runtime.h"
 #include "rtsp.h"
-#include "spatial_transport/mat_live_session.h"
+#include "spatial_transport/mat_announce.h"
 #include "spatial_audio/mat_source_control.h"
 #include "src/log_text.h"
 #include "stream.h"
@@ -1629,58 +1628,6 @@ namespace rtsp_stream {
     }
   };
 
-  struct mat_live_response_headers_t {
-    std::string live_epoch, live_domain, live_ssrc;
-    OPTION_ITEM codec {}, carrier {}, clock {}, crypto {}, epoch {}, domain {}, recovery {}, ssrc {}, background {};
-    mat_live_response_headers_t(const launch_session_t &session) {
-      if (session.mat_live_selected && session.mat_live) {
-        live_epoch = std::to_string(session.mat_live->profile.epoch);
-        live_domain = std::to_string(session.mat_live->profile.domain);
-        codec.option = const_cast<char *>("X-SS-Audio-Codec");
-        codec.content = const_cast<char *>(MAT_LIVE_NAME);
-        carrier.option = const_cast<char *>("X-SS-Mat-Carrier");
-        carrier.content = const_cast<char *>(MAT_CARRIER);
-        clock.option = const_cast<char *>("X-SS-Mat-Clock");
-        clock.content = const_cast<char *>(MAT_CLOCK);
-        crypto.option = const_cast<char *>("X-SS-Mat-Live-Crypto");
-        crypto.content = const_cast<char *>(MAT_LIVE_CRYPTO);
-        epoch.option = const_cast<char *>("X-SS-Mat-Live-Epoch");
-        epoch.content = live_epoch.data();
-        domain.option = const_cast<char *>("X-SS-Mat-Live-Domain");
-        domain.content = live_domain.data();
-        codec.next = &carrier;
-        carrier.next = &clock;
-        clock.next = &crypto;
-        crypto.next = &epoch;
-        epoch.next = &domain;
-        if (session.mat_live->recovery_selected) {
-          recovery.option = const_cast<char *>("X-SS-Mat-Live-Recovery");
-          recovery.content = const_cast<char *>(session.mat_live->recovery_selected == 2 ? "2" : "1");
-          domain.next = &recovery;
-          if (session.mat_live->recovery_selected == 2) {
-            live_ssrc = std::to_string(session.mat_live->ssrc);
-            ssrc.option = const_cast<char *>("X-SS-Mat-Live-Ssrc");
-            ssrc.content = live_ssrc.data();
-            recovery.next = &ssrc;
-            if (session.mat_live->background_selected) {
-              background.option = const_cast<char *>("X-SS-Mat-Background-Pause");
-              background.content = const_cast<char *>("1");
-              ssrc.next = &background;
-            }
-          }
-        }
-        return;
-      }
-    }
-    void
-    attach(OPTION_ITEM &head) {
-      if (!codec.option) return;
-      auto tail = &head;
-      while (tail->next) tail = tail->next;
-      tail->next = &codec;
-    }
-  };
-
   void
   cmd_announce(rtsp_server_t *server, tcp::socket &sock, launch_session_t &session, msg_t &&req) {
     OPTION_ITEM option {};
@@ -1703,7 +1650,7 @@ namespace rtsp_stream {
           session.negotiated_dynamic_hdr_format,
           session.negotiated_dynamic_hdr_fallback, session.endpoint_auto_refresh);
         dynamic_hdr_headers.attach(option);
-        mat_live_response_headers_t mat_headers(session);
+        mat_live_response_headers_t mat_headers(session.mat_live_selected ? session.mat_live.get() : nullptr);
         mat_headers.attach(option);
         respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
       }
@@ -1715,59 +1662,10 @@ namespace rtsp_stream {
     }
 
     auto live_lease_guard = util::fail_guard([&] { session.mat_live.reset(); });
-    std::vector<std::string_view> lines;
-
-    auto whitespace = [](char ch) {
-      return ch == '\n' || ch == '\r';
-    };
-
-    {
-      auto pos = std::begin(payload);
-      auto begin = pos;
-      while (pos != std::end(payload)) {
-        if (whitespace(*pos++)) {
-          lines.emplace_back(begin, pos - begin - 1);
-
-          while (pos != std::end(payload) && whitespace(*pos)) {
-            ++pos;
-          }
-          begin = pos;
-        }
-      }
-      if (begin != std::end(payload)) lines.emplace_back(begin, std::end(payload) - begin);
-    }
-
-    std::string_view client;
-    std::unordered_map<std::string_view, std::string_view> args;
-
-    for (auto line : lines) {
-      auto type = line.substr(0, 2);
-      if (type == "s="sv) {
-        client = line.substr(2);
-      }
-      else if (type == "a=") {
-        auto pos = line.find(':');
-        if (pos == std::string_view::npos || pos < 3) {
-          respond(sock, session, &option, 400, "Bad Request", req->sequenceNumber, {});
-          return;
-        }
-
-        auto name = line.substr(2, pos - 2);
-        auto val = line.substr(pos + 1);
-
-        if (!val.empty() && val.back() == ' ') {
-          val = val.substr(0, val.size() - 1);
-        }
-        if (name == "x-ml-general.endpointAutoRefreshVersion"sv && args.contains(name)) {
-          respond(sock, session, &option, 400, "Duplicate endpoint refresh version", req->sequenceNumber, {});
-          return;
-        }
-        auto [entry, inserted] = args.emplace(name, val);
-        if (!inserted && (name == "x-ml-audio.codec" || name.starts_with("x-ml-audio.mat-"))) {
-          respond(sock, session, &option, 400, "Bad Request", req->sequenceNumber, {});
-          return;
-        }
-      }
+    announce_args_t args;
+    if (const char *error = parse_announce_arguments(payload, args)) {
+      respond(sock, session, &option, 400, error, req->sequenceNumber, {});
+      return;
     }
 
     // Keep the attributes the client actually sent, before the defaults
@@ -1839,54 +1737,17 @@ namespace rtsp_stream {
       // Unknown values fall back to Opus to preserve compatibility.
       {
         const auto &codecStr = args.at("x-ml-audio.codec"sv);
-        bool has_mat_attributes = false;
-        for (const auto &[key, value] : args)
-          if (key.starts_with("x-ml-audio.mat-")) has_mat_attributes = true;
-        if (codecStr != MAT_LIVE_NAME && has_mat_attributes) {
-          respond(sock, session, &option, 415, "MAT attributes require explicit live MAT codec", req->sequenceNumber, {});
+        if (const char *error = select_mat_audio(args, session.mat_live.get(), session.setup_audio && config::audio.stream,
+                                               session.mat_live_described && config::audio.mat_live)) {
+          respond(sock, session, &option, 415, error, req->sequenceNumber, {});
           return;
         }
-        if (codecStr != MAT_LIVE_NAME) {
-          if (session.mat_live_described && config::audio.mat_live) {
-            respond(sock, session, &option, 415, "Requested MAT cannot fall back to another codec", req->sequenceNumber, {});
-            return;
-          }
-          session.mat_live.reset();
-        }
+        if (codecStr != MAT_LIVE_NAME) session.mat_live.reset();
         if (codecStr == MAT_LIVE_NAME) {
-          for (const auto &[name, value] : args)
-            if (name.starts_with("x-ml-audio.mat-") && !name.starts_with("x-ml-audio.mat-live")) {
-              respond(sock, session, &option, 415, "Mixed live/diagnostic MAT attributes", req->sequenceNumber, {});
-              return;
-            }
-          const auto value = [&args](std::string_view k) {
-            auto it = args.find(k);
-            return it == args.end() ? std::string {} : std::string(it->second);
-          };
-          const auto live_accepted = [&] {
-            return spatial_transport::accept_live(session.mat_live.get(),
-              value("x-ml-audio.mat-live"),
-              value("x-ml-audio.mat-live-carrier"),
-              value("x-ml-audio.mat-live-clock"),
-              value("x-ml-audio.mat-live-crypto"),
-              value("x-ml-audio.mat-live-epoch"),
-              value("x-ml-audio.mat-live-domain"));
-          };
-          if (!session.setup_audio || !config::audio.stream || !live_accepted()) {
-            session.mat_live.reset();
-            respond(sock, session, &option, 415, "Native live MAT source/profile unavailable", req->sequenceNumber, {});
-            return;
-          }
           config.audio.codec = audio::CODEC_MAT_LIVE;
           config.audio.mat_live = session.mat_live;
-          const auto recovery = value("x-ml-audio.mat-live-recovery");
-          if (!recovery.empty() && ((recovery != "1" && recovery != "2") || !session.mat_live->recovery_supported)) {
-            respond(sock, session, &option, 415, "MAT audio recovery unavailable", req->sequenceNumber, {});
-            return;
-          }
-          config.audio.mat_live_recovery = session.mat_live->recovery_selected = recovery == "2" ? 2 : recovery == "1" ? 1 : 0;
-          config.audio.mat_background_pause = session.mat_live->background_selected =
-            config.audio.mat_live_recovery == 2 && value("x-ml-audio.mat-background-pause") == "1";
+          config.audio.mat_live_recovery = session.mat_live->recovery_selected;
+          config.audio.mat_background_pause = session.mat_live->background_selected;
           config.audio.packetDuration = 1;  // FEC transport tick; media PTS is in the authenticated envelope.
         }
         else if (codecStr.starts_with("mat-")) {
@@ -2413,7 +2274,7 @@ namespace rtsp_stream {
       session.negotiated_dynamic_hdr_format,
       session.negotiated_dynamic_hdr_fallback, session.endpoint_auto_refresh);
     dynamic_hdr_headers.attach(option);
-    mat_live_response_headers_t mat_headers(session);
+    mat_live_response_headers_t mat_headers(session.mat_live_selected ? session.mat_live.get() : nullptr);
     mat_headers.attach(option);
 
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});

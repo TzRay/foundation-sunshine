@@ -33,6 +33,15 @@ namespace spatial_transport {
     LiveDiagnostics diagnostics;
     std::function<void(const LiveDiagnostics &)> report;
 
+    // Called by the producer after it has stopped reading/emitting. Releasing
+    // just the pipe subscription lets capture continue for any background duration.
+    void release_background_reader() {
+      if (source) {
+        source->stop();
+        source.reset();
+      }
+    }
+
     std::shared_ptr<LiveSession> next_generation(uint64_t epoch, uint32_t new_ssrc, std::function<bool()> cancelled) {
       auto next = std::make_shared<LiveSession>();
       next->profile = profile;

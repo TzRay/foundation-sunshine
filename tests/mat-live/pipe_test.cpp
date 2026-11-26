@@ -30,6 +30,8 @@ namespace spatial_audio {
 #define mat_auto_pipe mat_test_auto_pipe
 #include "../../src/spatial_audio/native_mat_pipe_source.h"
 #include "../../src/platform/windows/audio_route_state.h"
+#include "../../src/spatial_transport/mat_audio_recovery.h"
+#include "../../tools/sonic-mat-live/native_output_relay.h"
 #include "../../tools/sonic-mat-live/automatic_capture.h"
 #include <atomic>
 #include <iostream>
@@ -586,7 +588,7 @@ DeliveryLeaseFailure(bool expireWrite = false) {
   CheckPipe(starts == 2 && restores == 2, "Delivery route ownership was not balanced");
 }
 static void
-Reconnect(bool sourceFailure) {
+Reconnect(bool sourceFailure, std::string_view background = {}) {
   Shared shared;
   shared.ready = true;
   shared.encoder = 42;
@@ -662,10 +664,61 @@ Reconnect(bool sourceFailure) {
       uint64_t next = 0, last = 0;
       spatial_audio::Frame frame;
       CheckPipe(read(next, last, frame) == spatial_audio::Read::frame && next == 1 && frame.bytes[8] == 0x11, "First lease data");
-      CloseHandle(client);
-      client = INVALID_HANDLE_VALUE;
-      // A subsequent real cycle makes the writer observe the disconnect.
-      enqueue(cycle(0x22), false);
+      if (background.empty()) {
+        CloseHandle(client);
+        client = INVALID_HANDLE_VALUE;
+        enqueue(cycle(0x22), false);
+      } else {
+        spatial_transport::MatAudioRecovery recovery;
+        recovery.initialize(7, 2, 42);
+        MAT_BACKGROUND pause {MAT_BG_SUSPEND, 1, 0, 7};
+        CheckPipe(recovery.receive_background(pause), "Background request");
+        // Drive the same producer barrier used by audioThread. The source keeps
+        // publishing during a pause longer than the publisher's PLAY timeout.
+        std::atomic<bool> finished = false, acknowledged = false;
+        std::exception_ptr publisherError;
+        std::thread publisher([&] {
+          try {
+            NativeOutputRelay pcm;
+            auto nextCycle = std::chrono::steady_clock::now();
+            for (unsigned n = 0; n < 1550; ++n) {
+              auto c = cycle(0x22);
+              if (background == "pcm") {
+                std::span<const BYTE> bytes(c.bytes);
+                pcm.publish(shared, {c.qpc, bytes.first(spatial_audio::process_bytes), bytes.last(spatial_audio::process_bytes)});
+              } else {
+                // Model native_session's four-cycle object-source admission.
+                std::lock_guard lock(shared.mutex);
+                ++shared.cycles;
+                shared.last_cycle = GetTickCount64();
+                if (shared.playing && c.qpc >= shared.play_qpc) {
+                  CheckPipe(shared.queue.size() < 4, "Objects publisher overflow");
+                  shared.queue.push_back(std::move(c));
+                  shared.changed.notify_all();
+                }
+              }
+              if (auto state = recovery.take_background_reply()) acknowledged = state->verb == MAT_BG_SUSPENDED;
+              nextCycle += std::chrono::milliseconds(20);
+              std::this_thread::sleep_until(nextCycle);
+            }
+            std::lock_guard lock(shared.mutex);
+            CheckPipe(acknowledged && !shared.playing && !shared.failed && !shared.lease_failed &&
+                      shared.cycles >= 1550 && shared.queue.empty(), "Background publisher stalled or collected stale cycles");
+          } catch (...) { publisherError = std::current_exception(); }
+          MAT_BACKGROUND resume {MAT_BG_RESUME, 2, 0, 7};
+          recovery.receive_background(resume);
+          finished = true;
+        });
+        recovery.wait_background([&] {
+          CloseHandle(client);
+          client = INVALID_HANDLE_VALUE;
+        }, [] { return true; }, [&] { return finished.load(); });
+        publisher.join();
+        if (publisherError) std::rethrow_exception(publisherError);
+        // The relay's descriptor identity normally comes from the native
+        // records. Restore the synthetic fixture's ID before OPEN.
+        { std::lock_guard lock(shared.mutex); shared.encoder = 42; }
+      }
       open();
       {
         std::lock_guard lock(shared.mutex);
@@ -920,6 +973,10 @@ main(int argc, char **argv) {
     return 0;
   }
   try {
+    if (argc == 3 && std::string_view(argv[1]) == "--background") {
+      Reconnect(false, argv[2]);
+      return 0;
+    }
     SourceConnectDiagnostics();
     SourceOwnerDiagnostics();
     if (argc == 2 && std::string_view(argv[1]) == "--source-diagnostics") {

@@ -120,7 +120,7 @@ namespace spatial_transport {
     uint32_t issued_ssrc_ = 0, installed_generation_ = 0;
     uint64_t session_epoch_ = 0;
     MAT_BACKGROUND background_ {};
-    bool background_reply_ = false;
+    bool background_reply_ = false, resume_pending_ = false;
     std::atomic<uint32_t> background_serial_ {0};
     MAT_AUDIO_RECOVERY active_ {};
     std::deque<MAT_AUDIO_RECOVERY> outbound_;
@@ -147,7 +147,7 @@ namespace spatial_transport {
       if (phase_ == Phase::blocked) return;
       if (phase_ == Phase::failed && reason != MAT_RECOVERY_BLOCKED) return;
       phase_ = reason == MAT_RECOVERY_BLOCKED ? Phase::blocked : Phase::failed;
-      if (phase_ == Phase::blocked && background_.verb == MAT_BG_RESUMING) {
+      if (phase_ == Phase::blocked && resume_pending_) {
         // A source can become permanently unavailable before PREPARE exists.
         // A v2 FAIL for the fenced generation cannot acknowledge that outcome.
         background_.verb = MAT_BG_BLOCKED;
@@ -198,7 +198,7 @@ namespace spatial_transport {
         return true;
       }
       background_.verb = m.verb == MAT_BG_SUSPEND ? MAT_BG_SUSPENDED : MAT_BG_RESUMING;
-      background_reply_ = m.verb == MAT_BG_RESUME;
+      resume_pending_ = background_reply_ = m.verb == MAT_BG_RESUME;
       phase_ = m.verb == MAT_BG_SUSPEND ? Phase::pausing : Phase::restarting;
       if (phase_ == Phase::pausing) background_drain_deadline_ = Clock::now() + std::chrono::milliseconds(MAT_RECOVERY_TIMEOUT_MS);
       outbound_.clear();
@@ -215,9 +215,15 @@ namespace spatial_transport {
       return background_;
     }
     // Only the producer can confirm that every submitted copy has been retired.
-    template<class Drain, class Cancel>
-    bool wait_background(Drain drain, Cancel stopping) {
+    template<class Release, class Drain, class Cancel>
+    bool wait_background(Release release, Drain drain, Cancel stopping) {
       std::unique_lock lock(mutex_);
+      if (phase_ == Phase::pausing || phase_ == Phase::restarting) {
+        // RESUME may overtake a queued SUSPEND before this worker runs.
+        lock.unlock();
+        release();
+        lock.lock();
+      }
       if (phase_ == Phase::pausing) {
         auto serial = background_.serial;
         lock.unlock();
@@ -274,6 +280,7 @@ namespace spatial_transport {
       }
       else if (m.clientPort == active_.clientPort && m.verb == MAT_RECOVERY_STABLE && phase_ == Phase::playing) {
         attempts_ = 0;
+        resume_pending_ = false;
       }
       else return false;
       changed_.notify_all();
@@ -365,6 +372,22 @@ namespace spatial_transport {
       auto result = outbound_.front();
       outbound_.pop_front();
       return result;
+    }
+    template<class Send>
+    bool send_pending_controls(bool background_negotiated, Send send) {
+      if (background_negotiated) {
+        if (auto reply = take_background_reply()) {
+          uint8_t wire[MAT_BACKGROUND_BYTES];
+          MatBackgroundEncode(wire, &*reply);
+          if (!send(MAT_BACKGROUND_PTYPE, wire, sizeof(wire), "MAT background state")) return false;
+        }
+      }
+      while (auto message = take_outbound()) {
+        uint8_t wire[MAT_RECOVERY_V2_BYTES];
+        MatRecoveryEncode(wire, &*message);
+        if (!send(MAT_RECOVERY_PACKET_TYPE, wire, MatRecoverySize(&*message), "MAT audio recovery")) return false;
+      }
+      return true;
     }
   };
 }

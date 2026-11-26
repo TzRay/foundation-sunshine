@@ -195,10 +195,10 @@ BackgroundContracts() {
   MatBackgroundEncode(wire, &request);
   Check(MatBackgroundDecode(wire, sizeof(wire), &decoded) && recovery.receive_background(decoded));
   Check(recovery.suspended.load() && !recovery.take_outbound() && !recovery.take_background_reply());
-  Check(!recovery.wait_background([] { return false; }, [] { return false; }));
+  Check(!recovery.wait_background([] {}, [] { return false; }, [] { return false; }));
   Check(!recovery.take_background_reply());
   // The producer confirms the drain; no timeout or READY replaces that barrier.
-  Check(!recovery.wait_background([] { return true; }, [] { return true; }));
+  Check(!recovery.wait_background([] {}, [] { return true; }, [] { return true; }));
   auto ack = recovery.take_background_reply();
   Check(ack && ack->verb == MAT_BG_SUSPENDED && ack->generation == p.generation);
   recovery.poll(std::chrono::steady_clock::now() + std::chrono::hours(24));
@@ -223,10 +223,15 @@ BackgroundContracts() {
   next.verb = MAT_RECOVERY_STABLE; Check(!recovery.receive(next));
   next.verb = MAT_RECOVERY_PLAYING; Check(recovery.receive(next));
   next.verb = MAT_RECOVERY_STABLE; Check(recovery.receive(next));
+  // A later ordinary failure belongs to foreground recovery, not to the old UI serial.
+  auto foreground = next;
+  foreground.verb = MAT_RECOVERY_REQUEST; foreground.previousEpoch = next.newEpoch;
+  foreground.reason = MAT_RECOVERY_RETRYABLE;
+  Check(recovery.receive(foreground) && !recovery.take_background_reply());
   // Resume outruns the drain of the next SUSPEND. Its old ACK cannot be issued.
   request.serial = 3; resume.serial = 4;
   Check(recovery.receive_background(request));
-  Check(recovery.wait_background([&] { return recovery.receive_background(resume); }, [] { return false; }));
+  Check(recovery.wait_background([] {}, [&] { return recovery.receive_background(resume); }, [] { return false; }));
   Check(recovery.take_background_reply()->verb == MAT_BG_RESUMING);
   recovery.fail(MAT_RECOVERY_BLOCKED);
   Check(recovery.take_background_reply()->verb == MAT_BG_BLOCKED);
@@ -234,6 +239,30 @@ BackgroundContracts() {
   request.serial = 5;
   Check(recovery.receive_background(request));
   Check(recovery.take_background_reply()->verb == MAT_BG_BLOCKED);
+
+  spatial_transport::MatAudioRecovery control;
+  control.initialize(123, 2, 99);
+  Check(control.receive_background(resume) && control.begin(p));
+  unsigned writes = 0;
+  Check(!control.send_pending_controls(true, [&](auto type, auto, auto, auto) {
+    ++writes;
+    Check(type == MAT_BACKGROUND_PTYPE);
+    return false;
+  }));
+  Check(writes == 1 && control.take_outbound()->verb == MAT_RECOVERY_PREPARE);
+  Check(control.receive_background(resume));
+  Check(control.send_pending_controls(false, [&](auto type, auto, auto, auto) {
+    Check(type == MAT_RECOVERY_PACKET_TYPE); ++writes; return true;
+  }));
+  Check(writes == 2);
+  Check(control.take_background_reply()->verb == MAT_BG_RESUMING);
+  auto ready = p;
+  ready.verb = MAT_RECOVERY_READY; ready.clientPort = 50002;
+  Check(control.receive(ready) && control.start() && control.resumed());
+  ready.verb = MAT_RECOVERY_PLAYING; Check(control.receive(ready));
+  ready.verb = MAT_RECOVERY_STABLE; Check(control.receive(ready));
+  control.fail(MAT_RECOVERY_BLOCKED);
+  Check(control.blocked() && !control.take_background_reply());
 }
 
 static void
@@ -575,7 +604,7 @@ static void SourceGenerationChange() {
   };
   const auto active = [] { return false; };
   const auto wake = [&](auto until, const auto &cancelled) { Check(until == deadline && !cancelled()); ++wakes; };
-  Check(!spatial_audio::recover_mat_pipe(*source, deadline, active, wake) && wakes == 0 && !source->stopped);
+  Check(!spatial_audio::recover_mat_pipe(source.get(), deadline, active, wake) && wakes == 0 && !source->stopped);
   uint8_t key[16] = {};
   spatial_transport::LiveSession old;
   old.profile = {100, 1};
@@ -600,20 +629,20 @@ static void SourceGenerationChange() {
   retiring->reusable = false;
   retiring->allowed = false;
   bool blocked = false;
-  try { spatial_audio::recover_mat_pipe(*retiring, deadline, active, wake); }
+  try { spatial_audio::recover_mat_pipe(retiring, deadline, active, wake); }
   catch (const spatial_audio::MatSourceBlocked &) { blocked = true; }
   Check(blocked && wakes == 0);
   retiring->allowed = true;
   for (unsigned retry = 0; retry < 3; ++retry) {
     bool unavailable = false;
     try {
-      spatial_audio::recover_mat_pipe(*retiring, deadline, active, [](auto, const auto &) {
+      spatial_audio::recover_mat_pipe(retiring, deadline, active, [](auto, const auto &) {
         throw std::runtime_error("test publisher unavailable");
       });
     } catch (const std::runtime_error &e) { unavailable = std::string_view(e.what()) == "test publisher unavailable"; }
     Check(unavailable && first.received == 19 && first.ends == 0);
   }
-  auto replacement = spatial_audio::recover_mat_pipe(*retiring, deadline, active, wake);
+  auto replacement = spatial_audio::recover_mat_pipe(retiring, deadline, active, wake);
   Check(replacement && wakes == 1 && retiring->stopped);
   old.source = std::move(replacement);
   spatial_transport::MatAudioRecovery recovery;
@@ -634,13 +663,20 @@ static void SourceGenerationChange() {
   spatial_transport::live_session(*next, key, 16, [&](auto *p, auto n) { second.push(p, n); }, wait, active);
   Check(second.received == 2 && second.ends == 1);
   auto &healthy = static_cast<Pipe &>(*next->source);
-  Check(!spatial_audio::recover_mat_pipe(healthy, deadline, active, wake) && wakes == 1);
+  Check(!spatial_audio::recover_mat_pipe(&healthy, deadline, active, wake) && wakes == 1);
   next->capture->ensure_ready(spatial_audio::MatSessionSource::Pipe::reuse, deadline, active);
   auto third = next->next_generation(change.newEpoch + 1, change.ssrc, active);
   Check(third->capture == capture && third->reservation == reservation && third->source);
   MockClient thirdClient(third->profile, key);
   spatial_transport::live_session(*third, key, 16, [&](auto *p, auto n) { thirdClient.push(p, n); }, wait, active);
   Check(capture->reuses == 1 && thirdClient.received == 2 && thirdClient.ends == 1);
+  // Foreground recovery after an intentional pipe release acquires a fresh
+  // subscription even when a retired source could not normally be reprepared.
+  third->release_background_reader();
+  third->release_background_reader();
+  Check(!third->source && third->capture == capture && third->reservation == reservation);
+  auto resumedPipe = spatial_audio::recover_mat_pipe<Pipe>(nullptr, deadline, active, wake);
+  Check(resumedPipe && wakes == 2 && resumedPipe->limit == 2);
   std::cout << "PASS MAT source generation change after 19 cycles, three failed preparations and valid recovered frames on two successive recoveries\n";
 }
 

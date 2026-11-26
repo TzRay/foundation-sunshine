@@ -243,12 +243,15 @@ DrainClock() {
 }
 static void
 AutomaticLifetime() {
-  for (const auto &[sddl, expected] : std::vector<std::pair<const wchar_t *, bool>> {
-         { L"O:BAG:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)", true },
-         { L"O:BUG:BAD:(A;;FA;;;SY)(A;;FA;;;BA)", false },
-         { L"O:BAG:BAD:(A;;FA;;;BA)(A;;GW;;;AU)", false },
-         { L"O:BAG:BAD:(A;;FA;;;BA)(A;;WD;;;BU)", false },
-         { L"O:BAG:BA", false } }) {
+  struct AclCase { const wchar_t *sddl; bool expected, parent; };
+  for (const auto &[sddl, expected, parent] : std::vector<AclCase> {
+         { L"O:BAG:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)", true, true },
+         { L"O:BUG:BAD:(A;;FA;;;SY)(A;;FA;;;BA)", false, false },
+         { L"O:BAG:BAD:(A;;FA;;;BA)(A;;GW;;;AU)", false, false },
+         { L"O:BAG:BAD:(A;;FA;;;BA)(A;;WD;;;BU)", false, false },
+         { L"O:BAG:BAD:(A;;FA;;;BA)(A;;0x2;;;BU)", false, true },
+         { L"O:BAG:BAD:(A;;FA;;;BA)(A;;0x40;;;BU)", false, false },
+         { L"O:BAG:BA", false, false } }) {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     CheckPipe(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, nullptr), "Test deployment ACL");
     PSID owner = nullptr;
@@ -256,8 +259,10 @@ AutomaticLifetime() {
     BOOL present = FALSE, unused = FALSE;
     CheckPipe(GetSecurityDescriptorOwner(descriptor, &owner, &unused) && GetSecurityDescriptorDacl(descriptor, &present, &acl, &unused), "Read test deployment ACL");
     const bool accepted = spatial_audio::mat_protected_acl(owner, acl);
+    const bool parentAccepted = spatial_audio::mat_protected_acl(owner, acl, true);
     LocalFree(descriptor);
     CheckPipe(accepted == expected, "Installed capture ACL policy");
+    CheckPipe(parentAccepted == parent, "ProgramData parent ownership and delete protection");
   }
   const auto name = L"Local\\SunshineMatLiveOwner-test-" + std::to_wstring(GetCurrentProcessId());
   PSECURITY_DESCRIPTOR descriptor = nullptr;

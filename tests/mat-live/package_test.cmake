@@ -1,4 +1,11 @@
 # Staging only: never installs into Program Files or launches capture.
+file(READ "${CMAKE_CURRENT_LIST_DIR}/../../cmake/packaging/sunshine.iss.in" inno)
+foreach(name IN ITEMS sunshine-audio-route.exe sunshine-plugin-mat-capture.exe "*.dll" verify-install.ps1 mat-service.ps1 LICENSE.MinHook.txt)
+    string(FIND "${inno}" "\\mat-capture\\${name}\"; DestDir: \"{app}\\tools\\mat-capture\"" entry)
+    if(entry LESS 0)
+        message(FATAL_ERROR "Inno installer missing MAT component: ${name}")
+    endif()
+endforeach()
 function(verify_runtime runtime)
     if (NOT EXISTS "${runtime}/verify-install.ps1" OR NOT EXISTS "${runtime}/mat-service.ps1")
         message(FATAL_ERROR "Installed MAT version checker missing")

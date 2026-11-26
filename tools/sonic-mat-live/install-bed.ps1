@@ -17,10 +17,13 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/release-files.ps1"
 . "$PSScriptRoot/mat-service.ps1"
 . "$PSScriptRoot/release-install.ps1"
-$install = (Resolve-Path -LiteralPath $InstallRoot).ProviderPath
+$install = Resolve-MatPath $InstallRoot
+$ApprovedManifest = Resolve-MatPath $ApprovedManifest
+$PreviousManifest = Resolve-MatPath $PreviousManifest
+if ($HostPackage) { $HostPackage = Resolve-MatPath $HostPackage }
 Assert-MatMaintenanceLocation $install $PSScriptRoot
 $fullHost = [bool]$HostPackage
-if ($fullHost) { [void](Get-MatServiceTarget $install) }
+
 $config = Join-Path $install 'config/sunshine.conf'
 Assert-MatProtectedPath $config
 foreach ($parent in 'tools','assets') { Assert-MatProtectedPath (Join-Path $install $parent) }
@@ -52,7 +55,7 @@ try {
     }
 
     if (!$Output) { $Output = Join-Path $history ([guid]::NewGuid().ToString('N')) }
-    $out = [IO.Path]::GetFullPath($Output)
+    $out = Resolve-MatPath $Output
     Assert-MatProtectedPath ([IO.Path]::GetDirectoryName($out))
     if ($out.StartsWith($install+'\',[StringComparison]::OrdinalIgnoreCase) -and
         !$out.StartsWith($history+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Keep evidence outside the changing installation units' }
@@ -63,13 +66,20 @@ try {
     $stage = Join-Path $out 'staged'
     # Also verify the supplied candidates on a repeat installation.
     Stage-MatRelease $stage $install (Resolve-Path -LiteralPath $Build).ProviderPath $HostPackage $approved
+    $webMarker = Join-Path $install 'assets/web/.install-complete'
+    if ((Test-Path -LiteralPath $webMarker) -and !$approved.Files.ContainsKey('assets/web/.install-complete')) {
+        $file = [pscustomobject]@{path='assets/web/.install-complete'; sha256=(Get-FileHash -LiteralPath $webMarker).Hash}
+        if (!(Test-MatGeneratedEntry $install $file)) { throw 'Unrecognized Inno Web completion marker' }
+        [IO.File]::Copy($webMarker,(Join-Path $stage $file.path))
+    }
 
-    $running = Get-MatServiceRunning
+    $running = Get-MatServiceRunning $install
     if (!$running -and (Get-MatHostIdentity $install)) { throw 'A standalone Sunshine host is still running' }
     $before = [IO.File]::ReadAllBytes($config)
     $settings = Get-MatInstallSettings $config $install $running $Source $AudioSink
     if ($Python) {
         if ($settings.Source -ne 'bed') { throw 'Pipe verification needs a bed source' }
+        $Python = Resolve-MatPath $Python
         Assert-MatProtectedPath $Python
         foreach ($name in 'verify-managed-bed.ps1','bed_pipe_verify.py') { Assert-MatProtectedPath (Join-Path $PSScriptRoot $name) }
         if ($SourceTones) { Assert-MatProtectedPath (Join-Path $PSScriptRoot 'bed-source-probe.exe') }
@@ -78,11 +88,16 @@ try {
     if ($task) {
         $originalRelease = if ($same) { $approved } else { $previous }
         Assert-MatSavedTask $task $install $originalRelease
+        Assert-MatTaskSession $task
     }
     $journal = [ordered]@{installRoot=$install; fullHost=$fullHost; running=$running; taskExisted=[bool]$task; taskRunning=$task.State -eq 'Running'
         manageTask=($settings.Source -ne 'objects' -or [bool]$task)}
+    $journal.hasSwitchMarker = $true
+    $journal.runtimeFiles = !$same
+    $journal.taskEnabled = $task -and $task.State -ne 'Disabled'
     if ($task) { Export-ScheduledTask -TaskName $task.TaskName -TaskPath '\' | Set-Content -LiteralPath (Join-Path $out 'task.xml') -Encoding unicode }
     $baseline = if ($same) { $ApprovedManifest } else { $PreviousManifest }
+    if (!$same) { Save-MatRuntime $install (Join-Path $out 'previous') $previous }
     [IO.File]::Copy($baseline,(Join-Path $out 'previous.json'))
     [IO.File]::Copy($ApprovedManifest,(Join-Path $out 'approved.json'))
     [IO.File]::WriteAllBytes((Join-Path $out 'sunshine.conf.before'),$before)
@@ -94,27 +109,35 @@ try {
         if ($running) { Stop-MatHost $install }
         elseif ($fullHost) { Wait-MatHostExit $install }
         if ($task) { Suspend-MatPcmTask }
-        if (!$same) { Switch-MatRelease $install $stage (Join-Path $out 'previous') -RuntimeOnly:(!$HostPackage) }
+        [IO.File]::WriteAllText((Join-Path $out 'switch.ready'),'ready')
+        if (!$same) { Switch-MatRelease $install $stage (Join-Path $out 'previous') $approved $previous -RuntimeOnly:(!$HostPackage) }
         Assert-MatRelease $install $approved
 
         foreach ($key in $settings.Changes.Keys) { Set-MatSetting $config $key $settings.Changes[$key] }
-        if ($journal.manageTask) {
-            Install-MatPcmTask $install $config $out
-        }
-        $result = Confirm-MatInstallation $install $settings $running ([bool]($VerifyRunning -or $Python)) -FullHost:$fullHost
+        if ($settings.Source -ne 'objects') {
+            Install-MatPcmTask $install $config $out $running
+        } elseif ($task) { Unregister-ScheduledTask -TaskName 'Sunshine MAT PCM' -TaskPath '\' -Confirm:$false }
+        $result = Confirm-MatInstallation $install $settings $running ([bool]($VerifyRunning -or $Python)) -FullHost:$fullHost -Release $approved
         if ($Python) {
             & "$PSScriptRoot/verify-managed-bed.ps1" -Config $config -Build $PSScriptRoot -Python $Python -Output (Join-Path $out 'verification') -Seconds $VerifySeconds -SourceTones:$SourceTones
         }
-        if (!$running -and (Get-MatServiceRunning)) { Stop-MatHost $install }
+        if (!$running -and (Get-MatServiceRunning $install)) { Stop-MatHost $install }
         $result | Add-Member -NotePropertyName approvedVersion -NotePropertyValue $approved.Version
         $result | Add-Member -NotePropertyName backup -NotePropertyValue $out
         $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
         [IO.File]::Delete($pending)
-        $result
     } catch {
         $failure = $_
         Undo-MatInstallation $install $out
         [IO.File]::Delete($pending)
         throw $failure
     }
+    $stagePath = Resolve-MatPath $stage
+    if ($stagePath -ne (Join-Path (Resolve-MatPath $out) 'staged')) { throw 'Unexpected staging directory' }
+    if (Test-Path -LiteralPath $stagePath) {
+        Assert-MatProtectedPath $stagePath
+        try { Remove-Item -LiteralPath $stagePath -Recurse -Force }
+        catch { $result | Add-Member -NotePropertyName stagedCleanupPending -NotePropertyValue $stagePath }
+    }
+    $result
 } finally { $lock.Dispose() }

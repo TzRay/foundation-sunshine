@@ -15,7 +15,7 @@ Assert-MatMaintenanceLocation $InstallRoot $PSScriptRoot
 foreach ($name in 'register-mat-maintenance.ps1','install-bed.ps1','deployment.ps1','release-files.ps1','release-install.ps1','mat-service.ps1','deploy-approved-release.ps1') {
     Assert-MatProtectedPath (Join-Path $PSScriptRoot $name)
 }
-$install = (Resolve-Path -LiteralPath $InstallRoot).ProviderPath
+$install = Resolve-MatPath $InstallRoot
 Assert-MatProtectedPath (Join-Path $install 'config/sunshine.conf')
 $profileDir = Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N'))
 Initialize-MatDeploymentDirectory $profileDir

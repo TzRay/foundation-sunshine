@@ -7,9 +7,9 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/release-files.ps1"
 . "$PSScriptRoot/mat-service.ps1"
 . "$PSScriptRoot/release-install.ps1"
-$install = (Resolve-Path -LiteralPath $InstallRoot).ProviderPath
+$install = Resolve-MatPath $InstallRoot
 Assert-MatMaintenanceLocation $install $PSScriptRoot
-$out = (Resolve-Path -LiteralPath $Transaction).ProviderPath
+$out = Resolve-MatPath $Transaction
 Assert-MatProtectedPath $out
 $history = Join-Path $install '.mat-releases'
 $lockFile = Join-Path $history 'installation.lock'

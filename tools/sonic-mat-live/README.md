@@ -64,6 +64,15 @@ formats fail; they do not silently fall back to the PCM-bed source.
 
 For a manual bed installation, the protected `install-bed.ps1` accepts `-Build`, the two **protected** manifests, optional `-HostPackage` and `-AudioSink <name-or-ID>`. `-Source` also accepts `native`, `objects` or `applied`. `-VerifyRunning` temporarily starts a stopped service. For the optional live bed pipe check, install the reviewed `verify-managed-bed.ps1` and `tests/mat-live/bed_pipe_verify.py` beside the protected kit, provide a protected `-Python <python.exe>`, and place the reviewed `bed-source-probe.exe` there when using `-SourceTones`. Managed bed/native capture uses the current interactive user's logon task for access to Dolby's user registration. Objects capture is launched by the host.
 
+The maintenance transaction drains the host and its capture child. It preserves
+an occupied, previously approved hash-named DLL until Windows releases the file.
+The protected record in `.mat-releases/retained` identifies its exact bytes.
+An occupied ordinary executable leaves the previous release in place. Run
+maintenance from the existing manager's signed-in session when it is active.
+Offline registration starts the manager on the next logon or demand. If the
+running host has no audio engine during objects verification, the result is
+`installed-pending-audio-engine`. Verify the publisher again with the engine active.
+
 The supervisor follows the host PID/creation time, enable/source flags, endpoint format
 and audiodg PID/creation time. It waits for the previous publisher to stop and
 clean up before starting a new epoch. An enabled MAT request starts

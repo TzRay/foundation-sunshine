@@ -7,16 +7,20 @@ param(
  [switch]$SourceTones
 )
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/mat-service.ps1"
+$Config = Resolve-MatPath $Config
+$Output = Resolve-MatPath $Output
+$Build = Resolve-MatPath $Build
+$Python = Resolve-MatPath $Python
 if(Test-Path -LiteralPath $Output){throw 'Fresh managed verification directory required'}
 $out=(New-Item -ItemType Directory -Path $Output).FullName
 $stateFile=Join-Path $env:ProgramData 'Sunshine/MAT/manager.json'
 $original=[IO.File]::ReadAllBytes($Config)
-. "$PSScriptRoot/mat-service.ps1"
 $install = Split-Path (Split-Path $Config -Parent) -Parent
-$wasRunning = Get-MatServiceRunning
+$wasRunning = Get-MatServiceRunning $install
 $savedSettings = Get-MatDiskSettings $Config
 function Apply-Settings {
- if (Get-MatServiceRunning) { Stop-MatHost $install }
+ if (Get-MatServiceRunning $install) { Stop-MatHost $install }
  Start-MatHost
  return Wait-MatPublication $Config $install
 }
@@ -44,13 +48,7 @@ function Verify-Pipe($Manager,[string]$Name,[int]$Duration){
  $arguments='-I "'+$checker+'" --pipe "\\.\pipe\SunshineMatLive-active" --capture-log "'+$Manager.log+'" --output "'+$result+'"'
  if($SourceTones){$arguments+=' --tone-probe "'+(Join-Path $Build 'bed-source-probe.exe')+'" --endpoint "'+$Manager.endpoint+'"'}
  $reader=Start-Process -FilePath $Python -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $out ($Name+'.stdout.log')) -RedirectStandardError (Join-Path $out ($Name+'.stderr.log'))
- $deadline=[DateTime]::UtcNow.AddSeconds($Duration)
- do {
-  Start-Sleep -Milliseconds 500
-  if($reader.HasExited){throw "Pipe reader exited early; inspect $Name.stderr.log"}
- } until([DateTime]::UtcNow -ge $deadline)
- Stop-Source
- if(!$reader.WaitForExit(10000) -or $reader.ExitCode -ne 0){throw "Pipe receiver did not complete cleanly: $Name"}
+ Wait-MatPipeVerifier $reader $Duration { Stop-Source } $Name
  $proof=Get-Content -LiteralPath $result -Raw -Encoding utf8 | ConvertFrom-Json
  $capture=Get-Content -LiteralPath $Manager.log -Raw -Encoding utf8
  if($proof.result -ne 'PASS' -or $proof.cycles -lt 40*$Duration -or
@@ -79,7 +77,7 @@ try {
   ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
 } finally {
  try {
-  if (Get-MatServiceRunning) { Stop-MatHost $install }
+  if (Get-MatServiceRunning $install) { Stop-MatHost $install }
  } finally {
   [IO.File]::WriteAllBytes($Config,$original)
   if ($wasRunning) {

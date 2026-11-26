@@ -11,6 +11,10 @@
 #include "src/config.h"
 
 namespace {
+  TEST(ConfigParse, Utf8BomBeforeFirstOption) {
+    const auto values = config::parse_config("\xEF\xBB\xBFmat_source = bed\n");
+    ASSERT_EQ(values.at("mat_source"), "bed");
+  }
   class temporary_clients_config_t {
   public:
     temporary_clients_config_t():

@@ -22,7 +22,7 @@ Add-Content -LiteralPath "$kit/release-files.ps1" -Value @'
 function Assert-MatProtectedPath([string]$Path) { Assert-MatDeploymentEntry $Path }
 $moveUnitBody = ${function:Move-MatUnit}
 function Move-MatUnit([string]$From,[string]$To) {
-    if ($fixture.failAfterWrapper -and $From.EndsWith('staged\tools\mat-capture')) {
+    if ($fixture.failAfterWrapper -and $From.EndsWith('staged\assets\web')) {
         $fixture.failAfterWrapper=$false
         $fixture.sawNewWrapper = [IO.File]::ReadAllText((Join-Path $install $MatWrapper)) -eq 'service B'
         throw 'simulated switch failure after wrapper replacement'
@@ -54,7 +54,10 @@ function Wait-MatManager($Applied,[string]$State,[string]$StateFile) {
 '@
 Add-Content -LiteralPath "$kit/release-install.ps1" -Value @'
 function Get-MatPcmTask { return $null }
-function Install-MatPcmTask { $fixture.registered++ }
+function Install-MatPcmTask([string]$Install,[string]$Config,[string]$Output,[bool]$Start) {
+    $fixture.registered++
+    $fixture.registrationStarted = $Start
+}
 function Suspend-MatPcmTask {}
 '@
 function Stop-Service { throw 'Fixture attempted a real service operation' }
@@ -122,6 +125,7 @@ foreach ($hostPackage in $false,$true) {
             if ($hostPackage) { $argsHere.HostPackage="$root/$version" }
             $epoch=$fixture.epoch
             $r = & "$kit/install-bed.ps1" @argsHere
+            if ($fixture.registrationStarted -ne $running) { throw 'Offline registration unexpectedly started a manager' }
             $offline=!($running -or $verify)
             if ($fixture.running -ne $running -or $r.components.offline -ne $offline -or
                 (!$offline -and $r.host.Created -le $epoch) -or ($offline -and $fixture.epoch -ne $epoch) -or
@@ -228,6 +232,7 @@ foreach ($state in 'ready','error') {
     }
 }
 Write-Host 'PASS isolated deployment matrix, upgrade/repeat/rollback, partial switch, config bytes and host generation'
+& "$PSScriptRoot/deployment_review_test.ps1"
 
 # Exercise the SCM-to-image binding, including a different installation and a
 # same-name helper that is not the service PID. All process/SCM reads are fake.
@@ -263,6 +268,17 @@ $exe = Join-Path $component 'sunshine-plugin-mat-capture.exe'
 $compiler = Join-Path ([Environment]::GetFolderPath('Windows')) 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 & $compiler /nologo /target:exe "/out:$exe" $code
 if ($LASTEXITCODE) { throw 'Inert process fixture compilation failed' }
+$reader = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+$readerId = $reader.Id
+Require-Failure { Wait-MatPipeVerifier $reader 0 { throw 'fixture stop failed' } fixture } 'pipe verifier source stop failure'
+if (Get-Process -Id $readerId -ErrorAction SilentlyContinue) { throw 'Owned pipe verifier process was left running' }
+foreach ($name in 'sunshine-plugin-object-tap','sunshine-sonic-mat-worker') {
+    $sample = Join-Path $component ($name+'.tmp')
+    [IO.File]::WriteAllText($sample,$name)
+    $prefix = (Get-FileHash -LiteralPath $sample).Hash.Substring(0,16)
+    [IO.File]::Move($sample,(Join-Path $component ($name+'-'+$prefix+'.dll')))
+}
+[IO.File]::WriteAllText((Join-Path $component 'sunshine-audio-route.exe'),'inert route')
 $child = Start-Process -FilePath $exe -ArgumentList "--automatic $PID $($testOwner.Created) fixture" -WindowStyle Hidden -PassThru
 try {
     $result = & "$component/verify-install.ps1" -InstallRoot $objectRoot -Source objects
@@ -272,6 +288,17 @@ try {
 } finally {
     if (!$child.HasExited) { $child.Kill(); [void]$child.WaitForExit(5000) }
     $child.Dispose()
+}
+
+& {
+    function Get-CimInstance { return $null }
+    function Get-Process([string]$Name) {
+        if ($Name -ne 'audiodg') { throw "Unexpected idle-verifier process lookup: $Name" }
+    }
+    $idle = & "$component/verify-install.ps1" -InstallRoot $objectRoot -Source objects
+    if ($idle.publisherState -ne 'pending-audio-engine' -or $idle.publisherPid -or $idle.components.Count -ne 4) {
+        throw 'Idle objects verification must report deferred publisher identification'
+    }
 }
 
 # The live verifier must restore config bytes and service state even if a

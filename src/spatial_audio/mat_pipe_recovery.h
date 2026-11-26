@@ -9,17 +9,21 @@ namespace spatial_audio {
   template<class Pipe, class Wake, class Reuse>
   std::unique_ptr<Pipe> recover_mat_pipe(Pipe &old, std::chrono::steady_clock::time_point deadline,
     const std::function<bool()> &cancelled, Wake wake, Reuse reuse) {
+    require(!cancelled() && std::chrono::steady_clock::now() < deadline, "MAT source recovery deadline or cancellation");
     old.cancel_when(cancelled);
-    if (old.restart()) {
+    if (old.restart(deadline)) {
       try {
         reuse();
         if (old.owners_alive()) return {};
       } catch (...) {
         if (cancelled() || old.owners_alive()) throw;
       }
-    } else if (!old.can_reprepare()) throw MatSourceBlocked("MAT source failure is not safe to reprepare");
+    } else if (cancelled()) throw std::runtime_error("MAT source replacement cancelled");
+    else if (!old.can_reprepare()) throw MatSourceBlocked("MAT source failure is not safe to reprepare");
     old.stop();
-    wake(deadline, cancelled);
+    require(!cancelled() && std::chrono::steady_clock::now() < deadline, "MAT source replacement deadline or cancellation");
+    try { wake(deadline, cancelled); }
+    catch (const MatEncoderUnavailable &e) { throw MatSourceBlocked(e.what()); }
     require(!cancelled(), "MAT source replacement cancelled");
     const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
     require(remaining.count() > 0, "MAT source replacement deadline");

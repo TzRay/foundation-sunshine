@@ -290,10 +290,13 @@ wmain(int argc, wchar_t **argv) {
                   }
                   if (native && !desktop->has_source()) native->wait_for_pcm();
                 }
+                uint64_t published_qpc;
                 {
                   std::lock_guard lock(shared.mutex);
                   if (shared.failed) throw std::runtime_error(shared.error.empty() ? "MAT output/consumer failed" : shared.error);
+                  published_qpc = shared.recent_source_qpc(GetTickCount64());
                 }
+                if (desktop) desktop->confirm_output(published_qpc);
                 if(limit&&GetTickCount64()-began>=limit*1000)SetEvent(stop);if(interrupted||WaitForSingleObject(stop,0)==WAIT_OBJECT_0)InterlockedExchange(&ring->stop,1);
                 if(WaitForSingleObject(thread,0)==WAIT_OBJECT_0){if(Read64(&ring->read)!=Read64(&ring->write))continue;
                     require(ring->status==2&&!ring->error&&(interrupted||WaitForSingleObject(stop,0)==WAIT_OBJECT_0),"Unclean plugin capture end");assembler.finish();

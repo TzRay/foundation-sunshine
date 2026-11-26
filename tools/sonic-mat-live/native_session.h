@@ -103,12 +103,7 @@ class NativeSession {
         std::lock_guard lock(pipe_.mutex);
         watchdog_.output(source.phase());
         const bool current_source = source.phase() == 2 && (!endpoint_clocked() || Qpc() - qpc < receiver::hz() / 10);
-        bool first = !pipe_.ready && current_source;
-        pipe_.ready = pipe_.ready || current_source;
-        pipe_.encoder = domain_;
-        pipe_.last_cycle = progress;
-        ++pipe_.cycles;
-        if (first) {
+        if (pipe_.record_encoded_cycle(current_source, qpc, domain_, progress)) {
           printf("NATIVE_MAT_READY source=%s carrierBytes=61440 inputRenderer=0x%llx fileInput=0\n", sourceKind_, domain_);
           printf("CARRIER_FORMAT pc=0x%04x pd=%u carrierRate=192000 carrierChannels=8\n",
             unsigned(frame.bytes[4]) | unsigned(frame.bytes[5]) << 8, unsigned(frame.bytes[6]) | unsigned(frame.bytes[7]) << 8);

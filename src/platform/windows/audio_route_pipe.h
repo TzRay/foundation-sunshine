@@ -1,10 +1,36 @@
 #pragma once
+#include "audio_route_recovery.h"
 #include <windows.h>
 #include <chrono>
 #include <functional>
 #include <system_error>
 
 namespace audio_route {
+  struct RoutePipeLease {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    Handle helper;
+    RoutePipeLease() = default;
+    RoutePipeLease(const RoutePipeLease &) = delete;
+    void close() {
+      if (pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(pipe); // EOF lets the helper release its own transaction.
+        pipe = INVALID_HANDLE_VALUE;
+      }
+      if (helper) {
+        WaitForSingleObject(helper.get(), 2000);
+        helper.reset();
+      }
+    }
+    ~RoutePipeLease() { close(); }
+    template<class Recover>
+    void recover_failed_ack(Recover recover) {
+      close();
+      // Client cancellation ends selection. The user's existing transaction
+      // still needs a bounded restoration attempt after this helper sees EOF.
+      recover(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    }
+  };
+
   inline void wait_for_ack(HANDLE pipe, HANDLE helper, std::chrono::steady_clock::time_point deadline,
                            const std::function<bool()> &cancelled, char expected = 1) {
     while ((!cancelled || !cancelled()) && std::chrono::steady_clock::now() < deadline) {

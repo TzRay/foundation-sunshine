@@ -31,6 +31,24 @@ struct Shared {
   std::condition_variable changed;
   std::deque<Cycle> queue;
   bool failed = false, ended = false, playing = false, ready = false;
+  // Capture clock of the most recent complete phase-2 cycle. Access under mutex.
+  uint64_t source_qpc = 0, source_tick = 0;
+  bool record_encoded_cycle(bool current_source, uint64_t qpc, uint64_t domain, uint64_t now) {
+    const bool first = current_source && !ready;
+    if (current_source) {
+      source_qpc = qpc;
+      source_tick = now;
+      ready = true;
+    }
+    encoder = domain;
+    last_cycle = now;
+    ++cycles;
+    if (first) changed.notify_all();
+    return first;
+  }
+  uint64_t recent_source_qpc(uint64_t now) const {
+    return !failed && !ended && now - source_tick < 2000 ? source_qpc : 0;
+  }
   // Delivery failure belongs to one pipe lease, not the native source.
   bool lease_failed = false;
   const char *budget_reason = "none";
@@ -199,8 +217,11 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 131072, 4096, 0, &attributes);
       require(pipe != INVALID_HANDLE_VALUE, "Exclusive local MAT pipe");
       mat_capture::PipeIo transfer;
+      DWORD lease_error = ERROR_SUCCESS;
       const auto io = [&](void *buffer, DWORD size, bool write, DWORD timeout, std::function<bool()> cancelled = [] { return false; }) {
-        return transfer.transfer(pipe, buffer, size, write, timeout, [&] { return interrupted || cancelled(); });
+        const bool okay = transfer.transfer(pipe, buffer, size, write, timeout, [&] { return interrupted || cancelled(); });
+        if (!okay) lease_error = transfer.error();
+        return okay;
       };
       uint64_t sequence = 0, lease_started = 0;
       ULONG reader_pid = 0;
@@ -227,7 +248,10 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
       try {
         OVERLAPPED o {};
         o.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        require(o.hEvent != nullptr, "Pipe connect event");
+        if (!o.hEvent) {
+          lease_error = GetLastError();
+          throw std::runtime_error("Pipe connect event");
+        }
         BOOL connected = ConnectNamedPipe(pipe, &o);
         DWORD code = connected ? 0 : GetLastError();
         if (!connected && code == ERROR_PIPE_CONNECTED) connected = TRUE;
@@ -243,12 +267,17 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
             if (shared.failed || shared.ended) CancelIoEx(pipe, &o);
           }
           connected = GetOverlappedResult(pipe, &o, &n, TRUE);
+          if (!connected) code = GetLastError();
         }
         CloseHandle(o.hEvent);
-        if (connected) GetNamedPipeClientProcessId(pipe, &reader_pid);
+        if (!connected) {
+          lease_error = code;
+          throw std::runtime_error("Live source lease connect");
+        }
+        GetNamedPipeClientProcessId(pipe, &reader_pid);
         const auto unavailable = [&] {std::lock_guard lock(shared.mutex);return shared.failed||shared.ended; };
         char command[8];
-        require(connected && io(command, 8, false, 2000, unavailable), "Live source lease open");
+        require(io(command, 8, false, 2000, unavailable), "Live source lease open");
         const bool restart_supported = !memcmp(command, "MCAPOPN3", 8);
         require(restart_supported || !memcmp(command, "MCAPOPEN", 8), "Live source lease open");
         {
@@ -291,7 +320,11 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
           // Read only commands from this lease. The route owner and its first
           // role snapshot survive a logical restart on the same physical pipe.
           DWORD available = 0;
-          require(PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr), "Live source consumer disconnected");
+          if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
+            lease_error = GetLastError();
+            stage = "pipe_peek";
+            throw std::runtime_error("Live source consumer disconnected");
+          }
           if (available) {
             stage = "pipe_restart";
             require(restart_supported && io(command, 8, false, 2000, unavailable) && !memcmp(command, "MCAPREST", 8),
@@ -391,7 +424,7 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
         event.publisher = GetCurrentProcessId();
         event.reader = reader_pid;
         event.epoch = descriptor.epoch;
-        event.win32 = transfer.error();
+        event.win32 = lease_error;
         std::string_view(e.what()).copy(event.detail, sizeof(event.detail) - 1);
         {
           std::lock_guard lock(shared.mutex);

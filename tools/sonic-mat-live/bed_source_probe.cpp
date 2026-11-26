@@ -109,7 +109,8 @@ static void session_endpoints(const wchar_t *first, const wchar_t *second, bool 
     auto generation = host.select(selected);
     const auto deadline = GetTickCount64() + 4000;
     while (!host.ready(generation)) {
-      capture->next();
+      // This standalone probe checks the PCM reader without loading an encoder.
+      if (auto packet = capture->next()) capture->confirm_output(packet->header.firstQpc);
       if (GetTickCount64() >= deadline) throw std::runtime_error("Silent desktop did not produce PCM");
       Sleep(1);
     }
@@ -127,6 +128,7 @@ static void session_endpoints(const wchar_t *first, const wchar_t *second, bool 
       const receiver::Slot *packet = nullptr;
       while (!host.ready(resumed)) {
         packet = capture->next();
+        if (packet) capture->confirm_output(packet->header.firstQpc);
         if (GetTickCount64() >= until) throw std::runtime_error("Fresh PCM did not arrive on resume");
         if (!packet) Sleep(1);
       }

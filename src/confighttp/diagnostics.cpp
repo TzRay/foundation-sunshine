@@ -772,9 +772,9 @@ namespace confighttp::diagnostics {
       const bool object_publisher = snapshot.leases &&
           spatial_audio::mat_capture_process.owns_publisher(snapshot.publisher_pid, snapshot.publisher_created);
       const auto desktop = object_publisher ? spatial_audio::mat_capture_process.desktop_selection() : nullptr;
-      ULONG selection_generation = 0;
-      const auto desktop_endpoint = desktop ? desktop->active(&selection_generation) : std::string {};
-      if (desktop) output["endpoint_generation"] = selection_generation;
+      const auto desktop_endpoint = desktop ? desktop->active() : std::string {};
+      if (object_publisher || config::audio.mat_source == "objects")
+        output["endpoint_generation"] = spatial_audio::mat_capture_process.endpoint_generation();
       const bool desktop_switching = !desktop_endpoint.empty();
       const bool object_audio = snapshot.running && desktop_switching && spatial_audio::mat_capture_process.has_object_audio();
       if (config::audio.mat_source == "objects") output["object_endpoint_identity"] = false;
@@ -789,13 +789,16 @@ namespace confighttp::diagnostics {
           output["source_state"] = "streaming";
         }
       }
-      if (config::audio.mat_source == "objects" && !snapshot.leases) {
+      if (config::audio.mat_live && config::audio.stream && config::audio.mat_source == "objects" && !snapshot.leases) {
         const auto error = spatial_audio::mat_capture_process.failure().message;
         if (!error.empty()) {
           state = "error";
           output["last_error"] = error;
           output["source_state"] = "error";
           output["source_error"] = error;
+        } else if (spatial_audio::mat_capture_process.awaiting_launch()) {
+          state = "starting";
+          output["source_state"] = state;
         }
       }
 #endif

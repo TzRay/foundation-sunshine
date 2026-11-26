@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -10,7 +11,7 @@
 
 namespace spatial_audio {
   // The host selects a WASAPI endpoint. The desktop reader acknowledges it
-  // after receiving PCM from that exact device. A request never changes an encoder.
+  // after publishing a full cycle from that exact device. A request never changes an encoder.
   class MatDesktopEndpoint {
     struct Record {
       ULONG generation, ready, failed;
@@ -19,6 +20,8 @@ namespace spatial_audio {
     };
     HANDLE mutex_ = nullptr, mapping_ = nullptr;
     Record *record_ = nullptr;
+    // Host-side diagnostic survives retirement of the mapped record.
+    std::atomic<ULONG> last_requested_ {0};
     // A process failure can precede the first endpoint request (generation 0).
     static constexpr ULONG stopped = (std::numeric_limits<ULONG>::max)();
     void check_running() const {
@@ -32,15 +35,25 @@ namespace spatial_audio {
     ULONG new_generation() {
       record_->ready = record_->failed = 0;
       record_->generation = record_->generation >= stopped - 1 ? 1 : record_->generation + 1;
+      last_requested_.store(record_->generation);
       return record_->generation;
     }
     class Lock {
       HANDLE mutex_;
     public:
-      explicit Lock(HANDLE mutex): mutex_(mutex) {
+      Lock(HANDLE mutex, Record &record): mutex_(mutex) {
         const auto result = WaitForSingleObject(mutex_, 250);
         if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED)
           throw std::runtime_error("WASAPI endpoint selection lock unavailable");
+        if (result == WAIT_ABANDONED) {
+          // The previous owner may have died between writing a string and
+          // publishing its generation. Retire this mapping before any read.
+          record.ready = record.generation = 0;
+          record.requested[0] = 0;
+          constexpr char message[] = "WASAPI endpoint selection was interrupted";
+          memcpy(record.error, message, sizeof(message));
+          record.failed = stopped;
+        }
       }
       ~Lock() { ReleaseMutex(mutex_); }
     };
@@ -73,7 +86,7 @@ namespace spatial_audio {
     ULONG select(const std::wstring &endpoint) {
       if (endpoint.empty() || endpoint.size() >= std::size(record_->requested))
         throw std::invalid_argument("Invalid WASAPI render endpoint");
-      Lock lock(mutex_);
+      Lock lock(mutex_, *record_);
       check_running();
       std::copy(endpoint.begin(), endpoint.end(), record_->requested);
       record_->requested[endpoint.size()] = 0;
@@ -82,22 +95,24 @@ namespace spatial_audio {
     // The publisher is still alive. Reopen its WASAPI reader on the same
     // endpoint only if that reader reported a failure for our selection.
     ULONG retry_reader(ULONG generation) {
-      Lock lock(mutex_);
+      Lock lock(mutex_, *record_);
       check_running();
       if (!generation || record_->generation != generation) throw std::runtime_error("WASAPI endpoint selection was superseded");
       return record_->failed == generation ? new_generation() : generation;
     }
     void capture_stopped(const char *message) {
-      Lock lock(mutex_);
+      Lock lock(mutex_, *record_);
       if (!record_->failed) set_error(message);
       record_->failed = stopped;
     }
+    ULONG last_requested() const { return last_requested_.load(); }
     Request request() const {
-      Lock lock(mutex_);
+      Lock lock(mutex_, *record_);
+      check_running();
       return {record_->generation, record_->requested};
     }
     void complete(ULONG generation, const std::wstring &opened, const char *error = nullptr) {
-      Lock lock(mutex_);
+      Lock lock(mutex_, *record_);
       if (record_->generation != generation || record_->failed == generation || record_->failed == stopped) return;
       if (!error && _wcsicmp(opened.c_str(), record_->requested)) error = "WASAPI opened a different render endpoint";
       if (error) {
@@ -106,18 +121,18 @@ namespace spatial_audio {
       } else record_->ready = generation;
     }
     bool ready(ULONG generation) const {
-      Lock lock(mutex_);
+      Lock lock(mutex_, *record_);
       check_running();
       if (record_->generation != generation) throw std::runtime_error("WASAPI endpoint selection was superseded");
       if (record_->failed == generation) throw std::runtime_error(record_->error);
       return record_->ready == generation;
     }
     std::string reported_error() const {
-      Lock lock(mutex_);
+      Lock lock(mutex_, *record_);
       return record_->failed ? std::string(record_->error) : std::string {};
     }
     std::string active(ULONG *generation = nullptr) const {
-      Lock lock(mutex_);
+      Lock lock(mutex_, *record_);
       if (generation) *generation = record_->generation;
       if (!record_->generation || record_->generation != record_->ready || record_->failed) return {};
       std::string endpoint;

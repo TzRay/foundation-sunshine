@@ -11,34 +11,37 @@ if(Test-Path -LiteralPath $Output){throw 'Fresh managed verification directory r
 $out=(New-Item -ItemType Directory -Path $Output).FullName
 $stateFile=Join-Path $env:ProgramData 'Sunshine/MAT/manager.json'
 $original=[IO.File]::ReadAllBytes($Config)
-function Set-Setting([string]$Key,[string]$Value){
- $text=[IO.File]::ReadAllText($Config,[Text.Encoding]::UTF8)
- $replacement=$Key+' = '+$Value
- $text=[regex]::Replace($text,"(?m)^\s*$Key\s*=.*$",[Text.RegularExpressions.MatchEvaluator]{param($m) $replacement})
- [IO.File]::WriteAllText($Config,$text,[Text.UTF8Encoding]::new($false))
+. "$PSScriptRoot/mat-service.ps1"
+$install = Split-Path (Split-Path $Config -Parent) -Parent
+$wasRunning = Get-MatServiceRunning
+$savedSettings = Get-MatDiskSettings $Config
+function Apply-Settings {
+ if (Get-MatServiceRunning) { Stop-MatHost $install }
+ Start-MatHost
+ return Wait-MatPublication $Config $install
 }
-function Wait-Manager([string]$State){
- $deadline=[DateTime]::UtcNow.AddSeconds(30)
- do {
-  Start-Sleep -Milliseconds 200
-  $value=Get-Content -LiteralPath $stateFile -Raw -Encoding utf8 | ConvertFrom-Json
-  if($value.state -eq $State -and [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()-$value.updated_ms -lt 5000){return $value}
- } until([DateTime]::UtcNow -ge $deadline)
- throw "Manager did not reach $State : $($value | ConvertTo-Json -Compress)"
+function Wait-Bed([string]$State) {
+ $applied = Apply-Settings
+ if ($applied.Source -ne 'bed' -or $applied.Enabled -ne ($State -ne 'disabled')) {
+  throw 'The running host did not apply the requested bed settings'
+ }
+ if ($State -eq 'error' -and $applied.Sink -ne $missingSink) { throw 'Host did not apply the missing endpoint' }
+ return Wait-MatManager $applied $State $stateFile
 }
 function Stop-Source {
- Set-Setting 'mat_live' 'disabled'
- $stopped=Wait-Manager 'disabled'
+ Set-MatSetting $Config 'mat_live' 'disabled'
+ $stopped=Wait-Bed 'disabled'
  if($stopped.publisher_pid){throw 'Disabled manager retained its publisher'}
 }
 function Start-Source {
- Set-Setting 'mat_live' 'enabled'
- return Wait-Manager 'ready'
+ Set-MatSetting $Config 'mat_live' 'enabled'
+ return Wait-Bed 'ready'
 }
 function Verify-Pipe($Manager,[string]$Name,[int]$Duration){
  $result=Join-Path $out ($Name+'.json')
- $checker=(Join-Path $PSScriptRoot '../../tests/mat-live/bed_pipe_verify.py')
- $arguments='"'+$checker+'" --pipe "\\.\pipe\SunshineMatLive-active" --capture-log "'+$Manager.log+'" --output "'+$result+'"'
+ $checker=Join-Path $PSScriptRoot 'bed_pipe_verify.py'
+ if(!(Test-Path -LiteralPath $checker)){$checker=Join-Path $PSScriptRoot '../../tests/mat-live/bed_pipe_verify.py'}
+ $arguments='-I "'+$checker+'" --pipe "\\.\pipe\SunshineMatLive-active" --capture-log "'+$Manager.log+'" --output "'+$result+'"'
  if($SourceTones){$arguments+=' --tone-probe "'+(Join-Path $Build 'bed-source-probe.exe')+'" --endpoint "'+$Manager.endpoint+'"'}
  $reader=Start-Process -FilePath $Python -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $out ($Name+'.stdout.log')) -RedirectStandardError (Join-Path $out ($Name+'.stderr.log'))
  $deadline=[DateTime]::UtcNow.AddSeconds($Duration)
@@ -56,15 +59,18 @@ function Verify-Pipe($Manager,[string]$Name,[int]$Duration){
  return $proof
 }
 try {
- $first=Wait-Manager 'ready'
+ Set-MatSetting $Config 'mat_source' 'bed'
+ $first=Start-Source
  $short=Verify-Pipe $first 'initial' 5
  $second=Start-Source
  if($second.publisher_created -eq $first.publisher_created){throw 'MAT restart reused the old publisher'}
- Set-Setting 'audio_sink' ('Sunshine-MAT-missing-'+[guid]::NewGuid().ToString('N'))
- $missing=Wait-Manager 'error'
+ $missingSink='Sunshine-MAT-missing-'+[guid]::NewGuid().ToString('N')
+ Set-MatSetting $Config 'audio_sink' $missingSink
+ $missing=Wait-Bed 'error'
  if($missing.publisher_pid){throw 'Missing endpoint retained its publisher'}
  [IO.File]::WriteAllBytes($Config,$original)
- $recovered=Wait-Manager 'ready'
+ Set-MatSetting $Config 'mat_source' 'bed'
+ $recovered=Start-Source
  $soak=Verify-Pipe $recovered 'continuous' $Seconds
  $final=Start-Source
  @{result='PASS';source='bed';initial=$short;continuous=$soak;continuousSeconds=$Seconds;
@@ -72,5 +78,16 @@ try {
    shieldConnected=$false;hardwarePlaybackVerified=$false;avSyncVerified=$false} |
   ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
 } finally {
- [IO.File]::WriteAllBytes($Config,$original)
+ try {
+  if (Get-MatServiceRunning) { Stop-MatHost $install }
+ } finally {
+  [IO.File]::WriteAllBytes($Config,$original)
+  if ($wasRunning) {
+   Start-MatHost
+   $restored = Wait-MatPublication $Config $install
+   if ($restored.Source -ne $savedSettings.Source -or $restored.Enabled -ne $savedSettings.Enabled -or $restored.Sink -cne $savedSettings.Sink) {
+    throw 'The restarted host did not apply the restored MAT settings'
+   }
+  }
+ }
 }

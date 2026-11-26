@@ -4,10 +4,10 @@ if(Test-Path -LiteralPath $Output){throw 'Fresh operator test output required'}
 $out=(New-Item -ItemType Directory -Path $Output).FullName
 $control=Join-Path $PSScriptRoot manage-live.ps1
 . "$PSScriptRoot/deployment.ps1"
-# Launch-time validation needs only the three runtime artifacts. Source, docs
+# Launch-time validation needs only the four runtime artifacts. Source, docs
 # and test products may have moved or changed since the build was recorded.
 $package=Join-Path $out 'runtime-only';New-Item -ItemType Directory -Path $package|Out-Null
-$runtimeNames=@('sunshine-plugin-mat-capture.exe','sunshine-plugin-object-tap.dll','sunshine-sonic-mat-worker.dll')
+$runtimeNames=@(Get-MatRuntimeNames)
 $runtime=@($runtimeNames|ForEach-Object {
  $path=Join-Path $package $_;Set-Content -LiteralPath $path -Value 'hash fixture, never executed'
  @{name=$_;sha256=(Get-FileHash -LiteralPath $path).Hash.ToLower()}
@@ -16,29 +16,31 @@ Assert-MatBuildArtifacts $package @{binaries=$runtime}
 Assert-MatBuildArtifacts $package @{binaries=$runtime+@(@{name='absent-test.exe';sha256='0'*64});sources=@(@{path='missing-source-or-doc';sha256='0'*64})}
 foreach($case in @('MissingRecord','DuplicateRecord','InvalidHash','WrongHash','MissingFile','CorruptFile')){
  $entries=@($runtime|ForEach-Object {@{name=$_.name;sha256=$_.sha256}})
+ $name='sunshine-plugin-mat-capture.exe'
+ $record=$entries|Where-Object name -eq $name
  switch($case){
-  MissingRecord {$entries=@($entries|Select-Object -Skip 1)}
-  DuplicateRecord {$entries+=@($entries[0])}
-  InvalidHash {$entries[0].sha256='not-a-hash'}
-  WrongHash {$entries[0].sha256='0'*64}
-  MissingFile {Remove-Item -LiteralPath (Join-Path $package $runtimeNames[0])}
-  CorruptFile {Set-Content -LiteralPath (Join-Path $package $runtimeNames[0]) -Value 'corrupted fixture'}
+  MissingRecord {$entries=@($entries|Where-Object name -ne $name)}
+  DuplicateRecord {$entries+=@($record)}
+  InvalidHash {$record.sha256='not-a-hash'}
+  WrongHash {$record.sha256='0'*64}
+  MissingFile {Remove-Item -LiteralPath (Join-Path $package $name)}
+  CorruptFile {Set-Content -LiteralPath (Join-Path $package $name) -Value 'corrupted fixture'}
  }
  $rejected=$false;try{Assert-MatBuildArtifacts $package @{binaries=$entries}}catch{$rejected=$true}
  if(!$rejected){throw "Invalid runtime package accepted: $case"}
- if($case -in @('MissingFile','CorruptFile')){Set-Content -LiteralPath (Join-Path $package $runtimeNames[0]) -Value 'hash fixture, never executed'}
+ if($case -in @('MissingFile','CorruptFile')){Set-Content -LiteralPath (Join-Path $package $name) -Value 'hash fixture, never executed'}
 }
 # A build file swapped after the manifest check must not be deployed, and an
 # existing deployment must match the manifest rather than its own content.
-$deployTarget=Join-Path $out 'deploy-copy.dll';$source=Join-Path $package $runtimeNames[1]
-Copy-MatDeploymentFile $source $deployTarget $runtime[1].sha256
-Copy-MatDeploymentFile $source $deployTarget $runtime[1].sha256
+$deployTarget=Join-Path $out 'deploy-copy.dll';$source=Join-Path $package 'sunshine-plugin-object-tap.dll'
+Copy-MatDeploymentFile $source $deployTarget (Get-MatTrustedHash @{binaries=$runtime} 'sunshine-plugin-object-tap.dll')
+Copy-MatDeploymentFile $source $deployTarget (Get-MatTrustedHash @{binaries=$runtime} 'sunshine-plugin-object-tap.dll')
 Set-Content -LiteralPath $source -Value 'swapped after manifest check'
 $swapped=Join-Path $out 'deploy-swapped.dll'
-$rejected=$false;try{Copy-MatDeploymentFile $source $swapped $runtime[1].sha256}catch{if($_.Exception.Message -notmatch 'manifest'){throw};$rejected=$true}
+$rejected=$false;try{Copy-MatDeploymentFile $source $swapped (Get-MatTrustedHash @{binaries=$runtime} 'sunshine-plugin-object-tap.dll')}catch{if($_.Exception.Message -notmatch 'manifest'){throw};$rejected=$true}
 if(!$rejected -or (Test-Path -LiteralPath $swapped)){throw 'Swapped build binary was deployed'}
 Set-Content -LiteralPath $deployTarget -Value 'tampered deployment'
-$rejected=$false;try{Copy-MatDeploymentFile $source $deployTarget $runtime[1].sha256}catch{$rejected=$true}
+$rejected=$false;try{Copy-MatDeploymentFile $source $deployTarget (Get-MatTrustedHash @{binaries=$runtime} 'sunshine-plugin-object-tap.dll')}catch{$rejected=$true}
 if(!$rejected -or !(Test-Path -LiteralPath $deployTarget)){throw 'Tampered deployment accepted or removed'}
 Set-Content -LiteralPath $source -Value 'hash fixture, never executed'
 # Policy tests use in-memory ACLs and own workspace paths; no Program Files writes.
@@ -104,5 +106,6 @@ foreach($options in @(@{},@{Continuous=$true;Seconds=8})){
  $rejected=$false;try{& $control -Action Start -Build 'nonexistent' -Output "$out/not-created" -EnginePid 1 -EngineCreated 1 @options|Out-Null}catch{if($_.Exception.Message -notmatch 'exactly one'){throw};$rejected=$true}
  if(!$rejected -or (Test-Path "$out/not-created")){throw 'Invalid capture mode reached deployment/start'}
 }
+& "$PSScriptRoot/../../tests/mat-live/deployment_test.ps1" -Output (Join-Path $out 'release-fixture')
 @{result='PASS';scope='Runtime package, operator lifecycle and deployment guards';nativeCapture=$false}|ConvertTo-Json|Set-Content -LiteralPath "$out/proof.json"
 Write-Host 'PASS operator lifecycle, manifest-bound deployment and ACL/reparse guards; nativeCapture=0'

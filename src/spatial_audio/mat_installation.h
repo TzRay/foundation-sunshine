@@ -6,7 +6,7 @@
 
 namespace spatial_audio {
   inline bool
-  mat_protected_acl(PSID owner, PACL acl) {
+  mat_protected_acl(PSID owner, PACL acl, bool allow_new_children = false) {
     auto trusted = [](PSID sid) {
       LPWSTR text = nullptr;
       if (!ConvertSidToStringSidW(sid, &text)) return false;
@@ -16,8 +16,8 @@ namespace spatial_audio {
              value == L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
     };
     bool okay = owner && trusted(owner) && acl;
-    constexpr DWORD writes = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
-                             FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    const DWORD writes = (allow_new_children ? 0 : FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES) |
+                         FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
     for (DWORD i = 0; okay && i < acl->AceCount; ++i) {
       void *entry = nullptr;
       okay = GetAce(acl, i, &entry);
@@ -38,7 +38,7 @@ namespace spatial_audio {
   // Installed capture code runs elevated. Every ancestor must retain the
   // installer's trust boundary; being somewhere under Program Files is not enough.
   inline bool
-  mat_protected_entry(const std::filesystem::path &path) {
+  mat_protected_entry(const std::filesystem::path &path, bool allow_new_children = false) {
     const auto attributes = GetFileAttributesW(path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
     PSID owner = nullptr;
@@ -46,7 +46,7 @@ namespace spatial_audio {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
           &owner, nullptr, &acl, nullptr, &descriptor) != ERROR_SUCCESS) return false;
-    const bool okay = mat_protected_acl(owner, acl);
+    const bool okay = mat_protected_acl(owner, acl, allow_new_children && (attributes & FILE_ATTRIBUTE_DIRECTORY));
     LocalFree(descriptor);
     return okay;
   }

@@ -46,8 +46,8 @@ No old startup frames or synthetic MAT are inserted. Client PLAY still selects
 current complete cycles, so receiver acquisition from an ongoing stream remains
 a hardware acceptance requirement.
 
-The native hook is bundled in `sunshine-sonic-mat-worker.dll`; installation keeps
-the existing three-file deployment contract. `native-output-capture.exe` also
+The capture runtime includes the audio route helper, capture executable, object
+tap and MAT worker. `native-output-capture.exe` also
 provides bounded `--capture-endpoint` / `--publish-endpoint` diagnostics. Native
 output uses actual callback completion QPC, not a calibrated original media PTS.
 It rejects missing callbacks, renderer changes and invalid cycles. A device
@@ -55,13 +55,14 @@ invalidation ends the current epoch and permits the manager to retry only after
 the helper has stopped and both original entries have been restored. Unsupported
 formats fail; they do not silently fall back to the PCM-bed source.
 
-Run `install-bed.ps1 -Build <native-build> -Output <fresh-backup-directory>` as
-administrator. Optional `-HostPackage <Sunshine-package>` and
-`-ExpectedHostSha256 <hash>` update the host and Web UI with backups and rollback;
-`-AudioSink <name-or-ID>` selects the PCM endpoint. The native installer registers
-the `Sunshine MAT PCM` logon task for the current user with highest privileges.
-It starts after that user logs in; it is not a SYSTEM boot service, because
-Dolby Access package registration belongs to the user.
+### Approved Windows updates
+
+1. On the independent release machine, use `new-release-manifest.ps1 -Package <packaged-root> -Version <version> -Output <new-json>`. It lists `sunshine.exe`, all files in `assets/web` and all files in `tools/mat-capture`, including the packaged scripts, notice and content-named DLLs. Record the manifest SHA-256 through your release approval channel. Obtain the previous installed release's approved inventory the same way. For a legacy baseline with additional historical files, approve their paths and digests individually before migration. Building a digest on the candidate machine alone cannot approve a release.
+2. On the host, install the reviewed maintenance kit under a dedicated administrator-owned directory in Program Files. Copy `register-mat-maintenance.ps1`, `deploy-approved-release.ps1`, `install-bed.ps1`, `restore-mat-release.ps1`, `deployment.ps1`, `release-files.ps1`, `release-install.ps1` and `mat-service.ps1` from that reviewed release. If using a raw MSVC build as input, also include `verify-install.ps1`. Ordinary users need read access only. Existing installations of the old deployment task need an explicit administrative replacement. Record its principal, action and script digest and disable it before migration. The capture task has the separate name `Sunshine MAT PCM`.
+3. As the signed-in administrator, invoke the **protected** `register-mat-maintenance.ps1` with `-ApprovedManifest`, `-ApprovedSha256`, `-PreviousManifest`, `-PreviousSha256`, and `-Build <packaged-tools/mat-capture-or-native-build>`. Add `-HostPackage <packaged-root>` to update the host/Web, and `-InstallRoot` for a custom protected installation. Registration pins both approved manifests and the fixed candidate locations. It creates an on-demand task. When the stream is idle, run the registered `Sunshine MAT Deployment` task. The task takes its audio source and sink from the host's applied configuration, or the saved configuration when the service is stopped.
+4. The result and rollback inventory are under `<install>/.mat-releases/<transaction>/`. `installed-pending-first-start` records an offline installation. A running check records the new host PID, FILETIME and component identity. To revert, run the protected `restore-mat-release.ps1 -Transaction <transaction> -InstallRoot <install>` after streaming ends. It checks the approved previous inventory, restores the full previous Web directory, original configuration bytes, capture task and service state. If a process was interrupted during switching, the next invocation completes recovery before processing the new candidate.
+
+For a manual bed installation, the protected `install-bed.ps1` accepts `-Build`, the two **protected** manifests, optional `-HostPackage` and `-AudioSink <name-or-ID>`. `-Source` also accepts `native`, `objects` or `applied`. `-VerifyRunning` temporarily starts a stopped service. For the optional live bed pipe check, install the reviewed `verify-managed-bed.ps1` and `tests/mat-live/bed_pipe_verify.py` beside the protected kit, provide a protected `-Python <python.exe>`, and place the reviewed `bed-source-probe.exe` there when using `-SourceTones`. Managed bed/native capture uses the current interactive user's logon task for access to Dolby's user registration. Objects capture is launched by the host.
 
 The supervisor follows the host PID/creation time, enable/source flags, endpoint format
 and audiodg PID/creation time. It waits for the previous publisher to stop and

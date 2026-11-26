@@ -283,6 +283,7 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
           throw std::runtime_error("Identify MAT consuming process");
         }
         if (owner_pid && reader_pid != owner_pid) throw std::runtime_error("MAT consuming process differs from its owner");
+        stage = "pipe_open";
         const auto unavailable = [&] {std::lock_guard lock(shared.mutex);return shared.failed||shared.ended; };
         char command[8];
         require(io(command, 8, false, 2000, unavailable), "Live source lease open");

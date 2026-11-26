@@ -2,7 +2,9 @@
 #include "src/streaming/fec.h"
 #include "src/streaming/video_fec_order.h"
 #include <gtest/gtest.h>
+#include <future>
 #include <limits>
+#include <stdexcept>
 #include <memory>
 #include <vector>
 
@@ -32,6 +34,74 @@ TEST(VideoFec, LargeFrameOrderAdvancesLastOriginalAtSameWireCost) {
                             video_fec::plan(714, 0, 2), video_fec::plan(1010, 30, 2)}) {
     ASSERT_TRUE(small);
     EXPECT_FALSE(video_fec::should_interleave(*small));
+  }
+}
+
+TEST(VideoFec, PartiallySentFramesNeverReuseTheirSequenceRange) {
+  const auto layout = video_fec::plan(714, 30, 2);
+  ASSERT_TRUE(layout && layout->count >= 2);
+  constexpr std::uint32_t initial = 65530;
+  std::uint32_t expected_next = initial;
+  for (size_t g = 0; g < layout->count; ++g) {
+    expected_next += layout->blocks[g].data + layout->blocks[g].parity;
+  }
+
+  enum class failure { none, encoding, second_batch };
+  for (bool mixed : { false, true }) {
+    for (auto inject : { failure::none, failure::encoding, failure::second_batch }) {
+      std::uint32_t next = initial;
+      std::vector<std::uint16_t> sent, batch;
+      const auto flush = [&]() {
+        if (inject == failure::second_batch && !sent.empty()) throw std::runtime_error("send");
+        sent.insert(sent.end(), batch.begin(), batch.end());
+        batch.clear();
+      };
+      const auto emit = [&](std::uint32_t sequence) {
+        batch.push_back(static_cast<std::uint16_t>(sequence));
+        if (batch.size() == 8) flush();
+      };
+      const auto send = [&]() {
+        video_fec::send_frame(*layout, mixed, next, [&](const auto &bases) {
+          std::promise<void> worker;
+          auto parity = worker.get_future();
+          if (inject == failure::encoding) worker.set_exception(std::make_exception_ptr(std::runtime_error("parity")));
+          else worker.set_value();
+          video_fec::for_each_interleaved_shard(*layout, [&](size_t g, size_t x, unsigned) {
+            if (x >= layout->blocks[g].data && parity.valid()) parity.get();
+            emit(bases[g] + x);
+          });
+          if (!batch.empty()) flush();
+        }, [&](size_t g, std::uint32_t base) {
+          if (inject == failure::encoding && g == 1) throw std::runtime_error("prepare");
+          for (unsigned x = 0; x < layout->blocks[g].data + layout->blocks[g].parity; ++x) emit(base + x);
+          if (!batch.empty()) flush();
+        });
+      };
+
+      if (inject == failure::none) {
+        EXPECT_NO_THROW(send());
+        EXPECT_EQ(sent.size(), expected_next - initial);
+      } else {
+        EXPECT_THROW(send(), std::runtime_error);
+        EXPECT_LT(sent.size(), expected_next - initial);
+      }
+      ASSERT_GE(sent.size(), 8u);
+      EXPECT_EQ(sent.front(), 65530u);
+      EXPECT_EQ(sent[6], 0u);
+      EXPECT_EQ(next, expected_next);
+      std::array<bool, 65536> used {};
+      for (auto wire : sent) {
+        ASSERT_FALSE(used[wire]);
+        used[wire] = true;
+      }
+      // Feed the same live cursor to the next frame and inspect its actual first number.
+      const auto following = *video_fec::plan(1, 0, 0);
+      video_fec::send_frame(following, false, next, [](const auto &) { FAIL(); }, [&](size_t, std::uint32_t base) {
+        EXPECT_EQ(base, expected_next);
+        EXPECT_FALSE(used[static_cast<std::uint16_t>(base)]);
+      });
+      EXPECT_EQ(next, expected_next + 1);
+    }
   }
 }
 

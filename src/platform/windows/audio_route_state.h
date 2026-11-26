@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <exception>
 #include <string>
+#include <utility>
 
 namespace audio_route {
   struct RouteOwner {
@@ -18,36 +19,69 @@ namespace audio_route {
     std::wstring endpoint;
     std::array<std::wstring, 3> original, transitioning_from;
 
+    // While pending is present the old owner and original defaults are still
+    // committed. The snapshot is sufficient even if a helper dies after a write.
+    RouteOwner pending;
+    std::wstring target;
+    std::array<std::wstring, 3> before;
+
     bool owns(size_t role, const std::wstring &device) const {
       return owner.pid && !original[role].empty() && !device.empty() && (device == endpoint || device == transitioning_from[role]);
     }
+    template<class Read, class Write, class Save>
+    void rollback(Read read, Write write, Save save) {
+      if (!pending.pid) return;
+      for (size_t role = 0; role < before.size(); ++role) {
+        if (!before[role].empty() && before[role] != target && read(role) == target)
+          write(role, before[role]);
+      }
+      pending = {};
+      target.clear();
+      before = {};
+      save(*this);
+    }
 
     template<class Read, class Write, class Save>
-    void take(RouteOwner next_owner, const std::wstring &target, Read read, Write write, Save save) {
+    void take(RouteOwner next_owner, const std::wstring &selected, Read read, Write write, Save save) {
+      rollback(read, write, save);
       if (owner == next_owner) return;
-      BedRouteState next {next_owner, target, {}, {}};
-      std::array<std::wstring, 3> current;
-      for (size_t role = 0; role < current.size(); ++role) {
-        current[role] = read(role);
-        if (owns(role, current[role])) {
-          next.original[role] = original[role];
-          if (current[role] != target) next.transitioning_from[role] = current[role];
-        } else {
-          next.original[role] = current[role];
+      BedRouteState next {};
+      next.owner = next_owner;
+      next.endpoint = selected;
+      for (size_t role = 0; role < before.size(); ++role) {
+        before[role] = read(role);
+        next.original[role] = owns(role, before[role]) ? original[role] : before[role];
+      }
+      pending = next_owner;
+      target = selected;
+      save(*this);
+      try {
+        for (size_t role = 0; role < before.size(); ++role) {
+          const auto current = read(role);
+          if (current != before[role]) {
+            next.original[role] = current; // A manual selection during handoff wins.
+          } else if (current != selected) {
+            write(role, selected);
+          }
         }
+        save(next);
+      } catch (...) {
+        rollback(read, write, save);
+        throw;
       }
-      save(next); // The original defaults must survive partial selection or process exit.
-      *this = next;
-      for (size_t role = 0; role < current.size(); ++role)
-        if (current[role] != target) write(role, target);
-      if (transitioning_from != std::array<std::wstring, 3>{}) {
-        transitioning_from = {};
-        save(*this);
-      }
+      *this = std::move(next);
+    }
+
+    template<class Read, class Write>
+    void enforce(RouteOwner requesting, Read read, Write write) const {
+      if (owner != requesting || pending.pid) return;
+      for (size_t role = 0; role < original.size(); ++role)
+        if (read(role) != endpoint) write(role, endpoint);
     }
 
     template<class Read, class Write, class Save, class Failed>
     bool release(RouteOwner ending, Read read, Write write, Save save, Failed failed) {
+      rollback(read, write, save);
       if (!owner.pid || owner != ending) return true;
       bool okay = true;
       for (size_t role = 0; role < original.size(); ++role) {

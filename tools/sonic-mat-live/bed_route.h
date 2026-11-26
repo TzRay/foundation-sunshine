@@ -23,7 +23,9 @@ namespace sonic_live {
     std::wstring
     current(ERole role) {
       Microsoft::WRL::ComPtr<IMMDevice> device;
-      if (FAILED(enumerator_->GetDefaultAudioEndpoint(eRender, role, &device))) return {};
+      const auto hr = enumerator_->GetDefaultAudioEndpoint(eRender, role, &device);
+      if (hr == E_NOTFOUND) return {};
+      bed_hr(hr, "BED_ROUTE_READ_DEFAULT");
       LPWSTR id = nullptr;
       bed_hr(device->GetId(&id), "BED_ROUTE_CURRENT_ID");
       std::wstring value(id);
@@ -56,14 +58,36 @@ namespace sonic_live {
       if (requested && !requested()) return;
       auto state = journal.load();
       owner_ = journal.new_owner();
-      state.take(owner_, endpoint_, [&](int role) {
-        auto id = current(ERole(role));
-        printf("BED_ROUTE_SAVE role=%d endpoint=%ls\n", role, id.c_str());
-        return id;
-      },
-        [&](int role, const std::wstring &id) { bed_hr(policy_->SetDefaultEndpoint(id.c_str(), ERole(role)), "BED_ROUTE_SELECT"); },
-        [&](const auto &record) { journal.save(record); });
+      try {
+        state.take(owner_, endpoint_, [&](size_t role) { return current(ERole(role)); },
+          [&](size_t role, const auto &id) { bed_hr(policy_->SetDefaultEndpoint(id.c_str(), ERole(role)), "BED_ROUTE_SELECT"); },
+          [&](const auto &record) { journal.save(record); });
+      } catch (...) {
+        // take() rolled the partial handoff back. An already-ended old owner
+        // cannot perform the final release when the new selection fails.
+        auto previous = journal.load();
+        if (previous.owner.pid && journal.status(previous.owner) == audio_route::OwnerStatus::ended)
+          release_locked(journal, previous, previous.owner);
+        throw;
+      }
       printf("BED_ROUTE_SELECTED endpoint=%ls interactiveUser=1\n", endpoint_.c_str());
+    }
+    void enforce() {
+      // Defaults are normally stable. Re-read under the lock before a write so
+      // a stale helper cannot fight a newer lease.
+      for (int role = 0; role < 3; ++role) {
+        if (current(ERole(role)) == endpoint_) continue;
+        audio_route::BedRouteJournal journal;
+        journal.load().enforce(owner_, [&](size_t r) { return current(ERole(r)); },
+          [&](size_t r, const auto &id) { bed_hr(policy_->SetDefaultEndpoint(id.c_str(), ERole(r)), "BED_ROUTE_KEEP"); });
+        break;
+      }
+    }
+    bool release_locked(audio_route::BedRouteJournal &journal, audio_route::BedRouteState &state, audio_route::RouteOwner ending) {
+      return state.release(ending, [&](size_t r) { return current(ERole(r)); },
+        [&](size_t r, const auto &id) { bed_hr(policy_->SetDefaultEndpoint(id.c_str(), ERole(r)), "BED_ROUTE_RESTORE"); },
+        [&](const auto &record) { journal.save(record); },
+        [](size_t role, const char *error) { fprintf(stderr, "BED_ROUTE_RESTORE_FAILED role=%zu %s\n", role, error); });
     }
     bool
     restore() noexcept {
@@ -71,13 +95,7 @@ namespace sonic_live {
       try {
         audio_route::BedRouteJournal journal;
         auto state = journal.load();
-        const auto okay = state.release(owner_, [&](int role) { return current(ERole(role)); },
-          [&](int role, const std::wstring &id) {
-            bed_hr(policy_->SetDefaultEndpoint(id.c_str(), ERole(role)), "BED_ROUTE_RESTORE");
-            printf("BED_ROUTE_RESTORED role=%d endpoint=%ls\n", role, id.c_str());
-          },
-          [&](const auto &record) { journal.save(record); },
-          [](int role, const char *error) { printf("BED_ROUTE_RESTORE_FAILED role=%d %s\n", role, error); });
+        const auto okay = release_locked(journal, state, owner_);
         if (okay) owner_ = {};
         puts(okay ? "BED_ROUTE_RELEASED" : "BED_ROUTE_RELEASE_INCOMPLETE");
         return okay;
@@ -87,20 +105,24 @@ namespace sonic_live {
       }
     }
     ~BedRoute() { restore(); }
-    static bool restore_abandoned() {
-      if (!audio_route::BedRouteJournal::exists()) return true;
+    static int restore_abandoned(audio_route::RouteOwner verified = {}) {
+      if (!audio_route::BedRouteJournal::exists()) return 0;
       BedRoute route;
-      {
-        audio_route::BedRouteJournal journal;
-        const auto record = journal.load();
-        if (!record.owner.pid || !journal.owner_ended(record.owner)) return true;
-        route.owner_ = record.owner;
-      }
-      return route.restore();
+      audio_route::BedRouteJournal journal;
+      auto state = journal.load();
+      if (verified.pid && (verified != state.owner || state.pending.pid)) return 0;
+      state.rollback([&](size_t r) { return route.current(ERole(r)); },
+        [&](size_t r, const auto &id) { bed_hr(route.policy_->SetDefaultEndpoint(id.c_str(), ERole(r)), "BED_ROUTE_ROLLBACK"); },
+        [&](const auto &record) { journal.save(record); });
+      if (!state.owner.pid) return 0;
+      const auto status = journal.status(state.owner);
+      if (status == audio_route::OwnerStatus::live) return 0;
+      if (status == audio_route::OwnerStatus::denied && !verified.pid) return audio_route::owner_denied_exit;
+      return route.release_locked(journal, state, state.owner) ? 0 : 1;
     }
   };
 
-  inline int desktop_audio_route(const wchar_t *endpoint, const wchar_t *lifetime) {
+  inline int desktop_audio_route(const wchar_t *endpoint, const wchar_t *lifetime, bool keep_default = false) {
     if (std::wstring_view(lifetime).starts_with(LR"(\\.\pipe\SunshineMatDesktop-)")) {
       auto pipe = CreateFileW(lifetime, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
       if (pipe == INVALID_HANDLE_VALUE) return 1;
@@ -111,7 +133,20 @@ namespace sonic_live {
         char ready = 1;
         DWORD count = 0;
         if (WriteFile(pipe, &ready, 1, &count, nullptr) && count == 1)
-          ReadFile(pipe, &ready, 1, &count, nullptr);
+          while (true) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) break;
+            if (available) {
+              char mode = 0;
+              if (!ReadFile(pipe, &mode, 1, &count, nullptr) || count != 1 || (mode != 'K' && mode != 'U')) break;
+              keep_default = mode == 'K';
+              if (keep_default) route.enforce();
+              if (!WriteFile(pipe, &mode, 1, &count, nullptr) || count != 1) break;
+              continue;
+            }
+            if (keep_default) route.enforce();
+            Sleep(100);
+          }
         return route.restore() ? 0 : 1;
       } catch (const std::exception &e) {
         fprintf(stderr, "MAT desktop audio route failed: %s\n", e.what());

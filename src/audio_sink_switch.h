@@ -10,6 +10,22 @@
 #include <string>
 
 namespace audio_sink_switch {
+  // Acquire the new user's lease before retiring the prior helper. If acquisition
+  // throws, the old lease remains live and can still restore its own defaults.
+  template<class Route, class Acquire>
+  void apply_user_route(Route &route, std::string &assigned, const std::string &host,
+                        const std::string &target, bool keep, Acquire acquire) {
+    if (target.empty() || (target == host && !keep)) {
+      route.reset();
+      assigned.clear();
+    } else if (route && assigned == target) {
+      route->keep_default(keep);
+    } else {
+      route = acquire(target, keep);
+      assigned = target;
+    }
+  }
+
   /**
    * @brief Apply the desired default playback sink for the current host-audio state.
    * @tparam Control Anything with `set_sink(const std::string &)`,

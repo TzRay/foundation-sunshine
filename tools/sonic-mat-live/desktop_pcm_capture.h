@@ -27,7 +27,9 @@ namespace sonic_live {
         selection_(selection) {
       if (!selection_) open(endpoint);
     }
-    DesktopMatInput *input() const { return input_.get(); }
+    bool has_source() const { return bool(source_); }
+    DesktopMatInput *input() const { return source_ ? input_.get() : nullptr; }
+    const receiver::Slot &finish() { return input_->finish(); }
     int64_t captured_until_qpc() const { return source_ ? source_->captured_until_qpc() : 0; }
     const receiver::Slot *next() {
       try {

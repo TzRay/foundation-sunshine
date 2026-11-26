@@ -6,12 +6,18 @@
 namespace spatial_audio {
   // A null replacement means the current authenticated pipe and its route
   // survived the restart barrier. Only a recoverable disconnect needs demand.
-  template<class Pipe, class Wake>
+  template<class Pipe, class Wake, class Reuse>
   std::unique_ptr<Pipe> recover_mat_pipe(Pipe &old, std::chrono::steady_clock::time_point deadline,
-    const std::function<bool()> &cancelled, Wake wake) {
+    const std::function<bool()> &cancelled, Wake wake, Reuse reuse) {
     old.cancel_when(cancelled);
-    if (old.restart()) return {};
-    if (!old.can_reprepare()) throw MatSourceBlocked("MAT source failure is not safe to reprepare");
+    if (old.restart()) {
+      try {
+        reuse();
+        if (old.owners_alive()) return {};
+      } catch (...) {
+        if (cancelled() || old.owners_alive()) throw;
+      }
+    } else if (!old.can_reprepare()) throw MatSourceBlocked("MAT source failure is not safe to reprepare");
     old.stop();
     wake(deadline, cancelled);
     require(!cancelled(), "MAT source replacement cancelled");

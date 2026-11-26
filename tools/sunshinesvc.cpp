@@ -17,10 +17,13 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "src/crash/crash.h"
 #include "src/config_session_binding.h"
+#include "src/platform/windows/audio_route_recovery.h"
+#include "sunshinesvc_audio_route.h"
 #include "sunshinesvc_lifecycle.h"
 #include "sunshinesvc_log.h"
 #include "sunshinesvc_state.h"
@@ -42,6 +45,7 @@ SERVICE_STATUS_HANDLE service_status_handle;
 SERVICE_STATUS service_status;
 HANDLE stop_event;
 HANDLE session_change_event;
+sunshinesvc::AudioLoginRecovery audio_login_recovery;
 
 #define SERVICE_NAME "SunshineService"
 
@@ -56,6 +60,8 @@ HandlerEx(DWORD dwControl, DWORD dwEventType, LPVOID lpEventData, LPVOID lpConte
       // RDP session changes.  The physical console session is not necessarily
       // the session containing the signed-in user (for example, RDP can be
       // active while the console session is only Conn).
+      if (lpEventData)
+        audio_login_recovery.notify(dwEventType, static_cast<WTSSESSION_NOTIFICATION *>(lpEventData)->dwSessionId);
       switch (dwEventType) {
         case WTS_CONSOLE_CONNECT:
         case WTS_CONSOLE_DISCONNECT:
@@ -872,6 +878,34 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
   SetServiceStatus(service_status_handle, &service_status);
   NoteLifecycle(sunshinesvc::lifecycle::svc_start_line(sunshinesvc::lifecycle::unix_ms()));
 
+  std::thread restore_audio([log_file_handle] {
+    const auto image = std::filesystem::path(InstallDirectory()) / L"tools/mat-capture/sunshine-audio-route.exe";
+    audio_login_recovery.run([&](DWORD session) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      for (;;) {
+        try {
+          HANDLE raw = nullptr;
+          if (!WTSQueryUserToken(session, &raw))
+            throw std::system_error(GetLastError(), std::system_category(), "Audio route login token");
+          audio_route::Handle user(raw);
+          audio_route::recover_user_route(image, user.get(), deadline, [] { return WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0; });
+          return;
+        } catch (const std::system_error &e) {
+          // LOGON can precede both the user token and the mounting of HKEY_USERS\SID.
+          const auto code = e.code().value();
+          if ((code == ERROR_NO_TOKEN || code == ERROR_NO_SUCH_LOGON_SESSION || code == ERROR_FILE_NOT_FOUND ||
+               code == ERROR_PATH_NOT_FOUND) && std::chrono::steady_clock::now() < deadline) {
+            if (WaitForSingleObject(stop_event, 200) != WAIT_TIMEOUT) return;
+            continue;
+          }
+          WriteServiceLog(log_file_handle, "Audio route recovery session " + std::to_string(session) + ": " + e.what());
+        } catch (const std::exception &e) {
+          WriteServiceLog(log_file_handle, "Audio route recovery session " + std::to_string(session) + ": " + e.what());
+        }
+        return;
+      }
+    });
+  });
   GuiAgentProcess gui_agent;
   DWORD gui_agent_session_id = invalid_session_id;
   DWORD gui_agent_last_error = ERROR_SUCCESS;
@@ -1351,6 +1385,9 @@ ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
   }
 
   CloseGuiAgentHandle(gui_agent);
+
+  audio_login_recovery.stop();
+  restore_audio.join();
 
   // Let SCM know we've stopped
   service_status.dwCurrentState = SERVICE_STOPPED;

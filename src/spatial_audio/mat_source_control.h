@@ -1,5 +1,6 @@
 #pragma once
 #ifdef _WIN32
+#include "../config.h"
 #include "mat_capture_process.h"
 #include "mat_desktop_route.h"
 #include "mat_manager_control.h"
@@ -58,13 +59,14 @@ namespace spatial_audio {
       }
       if (target_.switch_default && !route_) {
         auto selected = std::make_unique<MatDesktopRoute>();
-        selected->acquire(target_.endpoint, deadline, cancelled);
+        selected->acquire(target_.endpoint, deadline, cancelled, config::audio.keep_sink_default);
         route_ = std::move(selected);
       }
     }
     void verify(const NativeMatPipeSource &pipe) const override {
       const auto &id = pipe.identity();
-      require(mat_capture_process.owns_publisher(id.publisher_pid, id.publisher_created),
+      require(selection_ && selection_ == mat_capture_process.desktop_selection() &&
+        mat_capture_process.owns_publisher(id.publisher_pid, id.publisher_created),
         "The active MAT pipe belongs to a different source");
     }
   };

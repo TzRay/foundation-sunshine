@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <optional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -222,4 +223,36 @@ TEST(AudioSinkSwitch, FallbackPlatformWithoutOwnershipRestoreSwitchesBothDirecti
   audio_sink_switch::restore_on_stop(control, kHostSink, "", true, restore_sink);
   EXPECT_FALSE(restore_sink);
   EXPECT_EQ(control.current_default, kHostSink);
+}
+
+TEST(AudioSinkSwitch, UserLeaseChangesPolicyWithoutReformattingOrReplacingTheOwner) {
+  struct Lease {
+    bool keeping;
+    void keep_default(bool enabled) { keeping = enabled; }
+  };
+  std::unique_ptr<Lease> route;
+  std::string assigned;
+  std::vector<std::string> formats;
+  auto apply = [&](const std::string &target, bool keep) {
+    audio_sink_switch::apply_user_route(route, assigned, kHostSink, target, keep, [&](const auto &sink, bool enforce) {
+      formats.push_back(sink);
+      if (sink == "missing") throw std::runtime_error("missing device");
+      return std::make_unique<Lease>(enforce);
+    });
+  };
+  apply(kHostSink, false);
+  EXPECT_FALSE(route);
+  apply(kVirtualSink, false);
+  auto *original_owner = route.get();
+  apply(kVirtualSink, true);
+  ASSERT_EQ(original_owner, route.get());
+  EXPECT_TRUE(route->keeping);
+  apply(kVirtualSink, false);
+  EXPECT_FALSE(route->keeping);
+  EXPECT_EQ(formats, (std::vector<std::string>{kVirtualSink}));
+  EXPECT_THROW(apply("missing", false), std::runtime_error);
+  EXPECT_EQ(original_owner, route.get());
+  EXPECT_EQ(assigned, kVirtualSink);
+  apply(kHostSink, false);
+  EXPECT_FALSE(route);
 }

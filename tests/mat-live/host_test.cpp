@@ -464,7 +464,8 @@ static void SourceGenerationChange() {
   using namespace std::chrono_literals;
   using Clock = std::chrono::steady_clock;
   struct Pipe: TestSource {
-    bool reusable = true, allowed = true;
+    bool reusable = true, allowed = true, alive = true;
+    bool owners_alive() const { return alive; }
     bool restart() {
       if (reusable) n = 0;
       return reusable;
@@ -491,7 +492,11 @@ static void SourceGenerationChange() {
   };
   const auto active = [] { return false; };
   const auto wake = [&](auto until, const auto &cancelled) { Check(until == deadline && !cancelled()); ++wakes; };
-  Check(!spatial_audio::recover_mat_pipe(*source, deadline, active, wake) && wakes == 0 && !source->stopped);
+  Check(!spatial_audio::recover_mat_pipe(*source, deadline, active, wake, [] {}) && wakes == 0 && !source->stopped);
+  Pipe race;
+  const auto replaced = spatial_audio::recover_mat_pipe(race, deadline, active, [](auto, const auto &) {},
+    [&] { race.alive = false; throw std::runtime_error("publisher exited after restart"); });
+  Check(replaced && race.stopped);
   uint8_t key[16] = {};
   spatial_transport::LiveSession old;
   old.profile = {100, 1};
@@ -516,7 +521,7 @@ static void SourceGenerationChange() {
   retiring->reusable = false;
   retiring->allowed = false;
   bool blocked = false;
-  try { spatial_audio::recover_mat_pipe(*retiring, deadline, active, wake); }
+  try { spatial_audio::recover_mat_pipe(*retiring, deadline, active, wake, [] {}); }
   catch (const spatial_audio::MatSourceBlocked &) { blocked = true; }
   Check(blocked && wakes == 0);
   retiring->allowed = true;
@@ -525,11 +530,11 @@ static void SourceGenerationChange() {
     try {
       spatial_audio::recover_mat_pipe(*retiring, deadline, active, [](auto, const auto &) {
         throw std::runtime_error("test publisher unavailable");
-      });
+      }, [] {});
     } catch (const std::runtime_error &e) { unavailable = std::string_view(e.what()) == "test publisher unavailable"; }
     Check(unavailable && first.received == 19 && first.ends == 0);
   }
-  auto replacement = spatial_audio::recover_mat_pipe(*retiring, deadline, active, wake);
+  auto replacement = spatial_audio::recover_mat_pipe(*retiring, deadline, active, wake, [] {});
   Check(replacement && wakes == 1 && retiring->stopped);
   old.source = std::move(replacement);
   spatial_transport::MatAudioRecovery recovery;
@@ -550,7 +555,7 @@ static void SourceGenerationChange() {
   spatial_transport::live_session(*next, key, 16, [&](auto *p, auto n) { second.push(p, n); }, wait, active);
   Check(second.received == 2 && second.ends == 1);
   auto &healthy = static_cast<Pipe &>(*next->source);
-  Check(!spatial_audio::recover_mat_pipe(healthy, deadline, active, wake) && wakes == 1);
+  Check(!spatial_audio::recover_mat_pipe(healthy, deadline, active, wake, [] {}) && wakes == 1);
   next->capture->ensure_ready(spatial_audio::MatSessionSource::Pipe::reuse, deadline, active);
   auto third = next->next_generation(change.newEpoch + 1, change.ssrc, active);
   Check(third->capture == capture && third->reservation == reservation && third->source);

@@ -286,6 +286,7 @@ namespace spatial_audio {
     cancel_when(std::function<bool()> fn) { cancelled_ = std::move(fn); }
     bool
     supports_restart() const { return restart_supported_; }
+    bool owners_alive() const { return owner_error().empty(); }
     bool
     can_reprepare() const { return reprepare_allowed_; }
     bool

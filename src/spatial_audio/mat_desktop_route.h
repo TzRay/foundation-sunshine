@@ -1,41 +1,43 @@
 #pragma once
-#include "../file_handler.h"
+#include "../platform/windows/audio_route_recovery.h"
+#include "../platform/windows/audio_route_pipe.h"
 #include "../audio_devices.h"
-#include "../platform/run_command.h"
 #include "../platform/windows/misc.h"
 #include "../uuid.h"
 #include "mat_installation.h"
 #include <chrono>
 #include <functional>
-#include <thread>
+#include <cstdio>
 
 namespace spatial_audio {
   // Closing the server end releases the route from any thread, including when
   // an abandoned DESCRIBE or the host process exits before audio starts.
   class MatDesktopRoute {
     HANDLE lease_ = INVALID_HANDLE_VALUE;
+    audio_route::Handle helper_;
+    bool keep_ = false;
     static auto image() {
       return std::filesystem::path(native_mat_guard::image(GetCurrentProcess())).parent_path() /
         "tools/mat-capture/sunshine-audio-route.exe";
     }
-    static boost::process::v1::child launch(const std::string &arguments) {
-      const auto executable = image();
-      const auto cmd = "\"" + file_handler::path_to_utf8(executable) + "\" " + arguments;
-      boost::filesystem::path cwd(executable.parent_path().wstring());
-      boost::process::v1::environment env = boost::this_process::environment();
-      std::error_code ec;
-      auto helper = platf::run_command(false, false, cmd, cwd, env, nullptr, ec, nullptr);
-      if (ec) throw std::system_error(ec, "Start desktop audio route");
-      return helper;
+    static audio_route::Handle user_token() {
+      if (!platf::is_running_as_system()) return {};
+      audio_route::Handle token(platf::retrieve_users_token(false));
+      if (!token) throw std::runtime_error("No signed-in user for desktop audio routing");
+      return token;
     }
   public:
     MatDesktopRoute() = default;
     MatDesktopRoute(const MatDesktopRoute &) = delete;
     ~MatDesktopRoute() {
       if (lease_ != INVALID_HANDLE_VALUE) CloseHandle(lease_);
+      if (helper_) WaitForSingleObject(helper_.get(), 2000); // Allow restoration after EOF.
     }
+    static bool available() { return std::filesystem::is_regular_file(image()); }
     static void recover_abandoned() {
-      if (std::filesystem::exists(image())) launch("--restore").detach();
+      if (!available()) return;
+      const auto token = user_token();
+      audio_route::recover_user_route(image(), token.get());
     }
     static audio_devices::session_render_route_t resolve(const std::string &speaker, const std::string &virtual_speaker, bool play_on_host) {
       std::vector<audio_devices::endpoint_t> devices;
@@ -57,7 +59,11 @@ namespace spatial_audio {
       return target;
     }
     void acquire(const std::string &endpoint, std::chrono::steady_clock::time_point deadline,
-                 const std::function<bool()> &cancelled) {
+                 const std::function<bool()> &cancelled, bool keep_default = false) {
+      const auto token = user_token();
+      audio_route::recover_user_route(image(), token.get(), deadline, cancelled);
+      if ((cancelled && cancelled()) || std::chrono::steady_clock::now() >= deadline)
+        throw std::runtime_error("Desktop audio route cancelled or expired before selection");
       const auto name = R"(\\.\pipe\SunshineMatDesktop-)" + uuid_util::uuid_t::generate().string();
       PSECURITY_DESCRIPTOR acl = nullptr;
       if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -70,27 +76,31 @@ namespace spatial_audio {
       LocalFree(acl);
       if (lease_ == INVALID_HANDLE_VALUE)
         throw std::system_error(error, std::system_category(), "Create desktop audio lease");
-      auto helper = launch("--desktop-audio-route " + endpoint + " " + name);
-      // The launched helper restores the previous defaults on EOF. Detaching
-      // avoids terminating it in the middle of a role change on error.
-      struct Detach {
-        boost::process::v1::child &process;
-        ~Detach() { process.detach(); }
-      } detach {helper};
-      if (!helper.valid()) throw std::runtime_error("Desktop audio route helper could not start");
-      while ((!cancelled || !cancelled()) && std::chrono::steady_clock::now() < deadline) {
-        char ready = 0;
-        DWORD bytes = 0;
-        if (ReadFile(lease_, &ready, 1, &bytes, nullptr) && bytes == 1 && ready == 1) {
-          ULONG pid = 0;
-          if (!GetNamedPipeClientProcessId(lease_, &pid) || pid != helper.id())
-            throw std::runtime_error("Unexpected desktop audio route acknowledgement");
-          return;
-        }
-        if (WaitForSingleObject(helper.native_handle(), 20) == WAIT_OBJECT_0)
-          throw std::runtime_error("Windows could not select the requested desktop audio endpoint");
+      keep_ = keep_default;
+      helper_ = audio_route::launch_helper(image(), token.get(), L"--desktop-audio-route " +
+        std::wstring(endpoint.begin(), endpoint.end()) + L" " + std::wstring(name.begin(), name.end()) +
+        (keep_default ? L" --keep-default" : L""));
+      try {
+        audio_route::wait_for_ack(lease_, helper_.get(), deadline, cancelled);
+      } catch (...) {
+        // End this helper's lease first, then let the same parent resolve a
+        // previous elevated owner if it exited during a failed handoff.
+        CloseHandle(lease_);
+        lease_ = INVALID_HANDLE_VALUE;
+        WaitForSingleObject(helper_.get(), 2000);
+        try { audio_route::recover_user_route(image(), token.get(), deadline, cancelled); }
+        catch (const std::exception &e) { fprintf(stderr, "Audio route recovery: %s\n", e.what()); }
+        throw;
       }
-      throw std::runtime_error("Desktop audio route timed out or was cancelled");
+    }
+    void keep_default(bool enabled) {
+      if (enabled == keep_) return;
+      const char command = enabled ? 'K' : 'U';
+      DWORD bytes = 0;
+      if (!WriteFile(lease_, &command, 1, &bytes, nullptr) || bytes != 1)
+        throw std::system_error(GetLastError(), std::system_category(), "Update audio route policy");
+      audio_route::wait_for_ack(lease_, helper_.get(), std::chrono::steady_clock::now() + std::chrono::seconds(2), {}, command);
+      keep_ = enabled;
     }
   };
 }

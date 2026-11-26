@@ -13,8 +13,7 @@ namespace spatial_audio {
   // Closing the server end releases the route from any thread, including when
   // an abandoned DESCRIBE or the host process exits before audio starts.
   class MatDesktopRoute {
-    HANDLE lease_ = INVALID_HANDLE_VALUE;
-    audio_route::Handle helper_;
+    audio_route::RoutePipeLease lease_;
     bool keep_ = false;
     static auto image() {
       return std::filesystem::path(native_mat_guard::image(GetCurrentProcess())).parent_path() /
@@ -29,10 +28,6 @@ namespace spatial_audio {
   public:
     MatDesktopRoute() = default;
     MatDesktopRoute(const MatDesktopRoute &) = delete;
-    ~MatDesktopRoute() {
-      if (lease_ != INVALID_HANDLE_VALUE) CloseHandle(lease_);
-      if (helper_) WaitForSingleObject(helper_.get(), 2000); // Allow restoration after EOF.
-    }
     static bool available() { return std::filesystem::is_regular_file(image()); }
     static void recover_abandoned() {
       if (!available()) return;
@@ -70,25 +65,26 @@ namespace spatial_audio {
             L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019B;;;IU)", SDDL_REVISION_1, &acl, nullptr))
         throw std::system_error(GetLastError(), std::system_category(), "Create desktop audio lease permissions");
       SECURITY_ATTRIBUTES attributes {sizeof(attributes), acl, FALSE};
-      lease_ = CreateNamedPipeA(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+      lease_.pipe = CreateNamedPipeA(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4, 4, 0, &attributes);
       auto error = GetLastError();
       LocalFree(acl);
-      if (lease_ == INVALID_HANDLE_VALUE)
+      if (lease_.pipe == INVALID_HANDLE_VALUE)
         throw std::system_error(error, std::system_category(), "Create desktop audio lease");
       keep_ = keep_default;
-      helper_ = audio_route::launch_helper(image(), token.get(), L"--desktop-audio-route " +
+      lease_.helper = audio_route::launch_helper(image(), token.get(), L"--desktop-audio-route " +
         std::wstring(endpoint.begin(), endpoint.end()) + L" " + std::wstring(name.begin(), name.end()) +
         (keep_default ? L" --keep-default" : L""));
       try {
-        audio_route::wait_for_ack(lease_, helper_.get(), deadline, cancelled);
+        audio_route::wait_for_ack(lease_.pipe, lease_.helper.get(), deadline, cancelled);
       } catch (...) {
         // End this helper's lease first, then let the same parent resolve a
         // previous elevated owner if it exited during a failed handoff.
-        CloseHandle(lease_);
-        lease_ = INVALID_HANDLE_VALUE;
-        WaitForSingleObject(helper_.get(), 2000);
-        try { audio_route::recover_user_route(image(), token.get(), deadline, cancelled); }
+        try {
+          lease_.recover_failed_ack([&](auto cleanup_deadline) {
+            audio_route::recover_user_route(image(), token.get(), cleanup_deadline);
+          });
+        }
         catch (const std::exception &e) { fprintf(stderr, "Audio route recovery: %s\n", e.what()); }
         throw;
       }
@@ -97,9 +93,9 @@ namespace spatial_audio {
       if (enabled == keep_) return;
       const char command = enabled ? 'K' : 'U';
       DWORD bytes = 0;
-      if (!WriteFile(lease_, &command, 1, &bytes, nullptr) || bytes != 1)
+      if (!WriteFile(lease_.pipe, &command, 1, &bytes, nullptr) || bytes != 1)
         throw std::system_error(GetLastError(), std::system_category(), "Update audio route policy");
-      audio_route::wait_for_ack(lease_, helper_.get(), std::chrono::steady_clock::now() + std::chrono::seconds(2), {}, command);
+      audio_route::wait_for_ack(lease_.pipe, lease_.helper.get(), std::chrono::steady_clock::now() + std::chrono::seconds(2), {}, command);
       keep_ = enabled;
     }
   };

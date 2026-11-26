@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -11,7 +12,7 @@
 
 namespace spatial_audio {
   // The host selects a WASAPI endpoint. The desktop reader acknowledges it
-  // after receiving PCM from that exact device. A request never changes an encoder.
+  // after publishing a full cycle from that exact device. A request never changes an encoder.
   class MatDesktopEndpoint {
     struct Record {
       ULONG generation, ready, failed;
@@ -20,6 +21,8 @@ namespace spatial_audio {
     };
     HANDLE mutex_ = nullptr, mapping_ = nullptr;
     Record *record_ = nullptr;
+    // Host-side diagnostic survives retirement of the mapped record.
+    std::atomic<ULONG> last_requested_ {0};
     // A process failure can precede the first endpoint request (generation 0).
     static constexpr ULONG stopped = (std::numeric_limits<ULONG>::max)();
     template <class Char, size_t N>
@@ -39,6 +42,7 @@ namespace spatial_audio {
     ULONG new_generation() {
       record_->ready = record_->failed = 0;
       record_->generation = record_->generation >= stopped - 1 ? 1 : record_->generation + 1;
+      last_requested_.store(record_->generation);
       return record_->generation;
     }
     class Lock {
@@ -108,6 +112,7 @@ namespace spatial_audio {
       if (!record_->failed) set_error(message);
       record_->failed = stopped;
     }
+    ULONG last_requested() const { return last_requested_.load(); }
     Request request() const {
       Lock lock(mutex_, *record_);
       check_running();

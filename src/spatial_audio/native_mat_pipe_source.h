@@ -35,6 +35,20 @@ namespace spatial_audio {
                    owner + " exited with code " + std::to_string(code);
   }
 
+  inline DWORD mat_pipe_time_left(std::chrono::steady_clock::time_point deadline, DWORD maximum,
+      bool cancelled, bool &can_reprepare, const char *timeout_message) {
+    if (cancelled) {
+      can_reprepare = false;
+      throw std::runtime_error("MAT pipe cancelled");
+    }
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    if (remaining.count() <= 0) {
+      can_reprepare = true;
+      throw std::runtime_error(timeout_message);
+    }
+    return remaining.count() < maximum ? static_cast<DWORD>(remaining.count()) : maximum;
+  }
+
   class NativeMatPipeSource final: public EncodedAudioSource {
     HANDLE pipe_ = INVALID_HANDLE_VALUE, publisher_ = nullptr, engine_ = nullptr;
     mat_capture::PipeIo pipe_io_;
@@ -182,14 +196,8 @@ namespace spatial_audio {
           }
         };
         const auto prepare_timeout = [&](DWORD maximum) {
-          check_cancelled();
-          const auto now = std::chrono::steady_clock::now();
-          if (now >= prepare_deadline) {
-            reprepare_allowed_ = true;
-            throw std::runtime_error("MAT source preparation deadline");
-          }
-          const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(prepare_deadline - now);
-          return remaining < std::chrono::milliseconds(maximum) ? DWORD(remaining.count()) : maximum;
+          return mat_pipe_time_left(prepare_deadline, maximum, cancelled_(), reprepare_allowed_,
+            "MAT source preparation deadline");
         };
         const auto prepare_io = [&](void *data, DWORD bytes, bool writing) {
           io(data, bytes, writing, prepare_timeout(2000));
@@ -289,18 +297,17 @@ namespace spatial_audio {
     bool
     can_reprepare() const { return reprepare_allowed_; }
     bool
-    restart() {
+    restart(std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max()) {
       if (!restart_supported_ || pipe_ == INVALID_HANDLE_VALUE) return false;
       if (state_ != State::idle && state_ != State::running) return false;
       try {
         check_owners();
         // A previous client preparation can leave an authenticated source paused.
         if (state_ == State::idle) return true;
-        const auto deadline = GetTickCount64() + 2000;
+        const auto deadline = (std::min)(until, std::chrono::steady_clock::now() + std::chrono::seconds(2));
         const auto bounded_io = [&](void *data, size_t bytes, bool writing) {
-          const auto now = GetTickCount64();
-          require(now < deadline, "Native MAT restart barrier timeout");
-          io(data, DWORD(bytes), writing, DWORD(deadline - now));
+          io(data, DWORD(bytes), writing, mat_pipe_time_left(deadline, 2000, cancelled_(), reprepare_allowed_,
+            "Native MAT restart barrier timeout"));
         };
         char command[8];
         memcpy(command, "MCAPREST", sizeof(command));

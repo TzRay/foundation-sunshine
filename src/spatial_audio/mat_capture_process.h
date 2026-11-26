@@ -3,6 +3,9 @@
 #include "mat_installation.h"
 #include "mat_desktop_endpoint.h"
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shellapi.h>
@@ -13,20 +16,77 @@
 
 namespace spatial_audio {
   inline constexpr wchar_t mat_capture_stop_sddl[] = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100000;;;AU)";
-  class MatCaptureProcess {
-    struct State {
-      std::mutex mutex;
-      HANDLE stop = nullptr, process = nullptr;
-      HANDLE objects_active = nullptr;
-      std::shared_ptr<MatDesktopEndpoint> desktop;
-      std::string error;
-      MatEncoderFailure encoder_failure = MatEncoderFailure::none;
-      ~State() {
-        if (process) CloseHandle(process);
-        if (stop) CloseHandle(stop);
-        if (objects_active) CloseHandle(objects_active);
-      }
+  // Observes one launch made by the host startup path. Waiters never launch a child.
+  struct MatCaptureLaunch {
+    std::mutex mutex;
+    std::condition_variable changed;
+    ULONG last_generation = 0;
+    HANDLE stop = nullptr, process = nullptr;
+    HANDLE objects_active = nullptr;
+    std::shared_ptr<MatDesktopEndpoint> desktop;
+    std::string error;
+    MatEncoderFailure encoder_failure = MatEncoderFailure::none;
+    ~MatCaptureLaunch() {
+      if (process) CloseHandle(process);
+      if (stop) CloseHandle(stop);
+      if (objects_active) CloseHandle(objects_active);
+    }
+    struct Failure {
+      std::string message;
+      MatEncoderFailure encoder = MatEncoderFailure::none;
     };
+    void finish_launch(HANDLE child, DWORD code) {
+      std::lock_guard lock(mutex);
+      process = child;
+      if (!child) {
+        error = code == ERROR_CANCELLED ? "MAT authorization was cancelled. Restart Sunshine and approve the capture request to retry." :
+          "MAT capture could not start (Windows error " + std::to_string(code) + "). Restart Sunshine to retry.";
+        desktop.reset();
+      }
+      changed.notify_all();
+    }
+    Failure failure_locked() {
+      if (!error.empty()) return {error, encoder_failure};
+      if (process && WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+        DWORD code = 1;
+        if (!GetExitCodeProcess(process, &code))
+          error = "MAT capture exit status unavailable (Windows error " + std::to_string(GetLastError()) + ").";
+        else if (code == 4) error = "MAT cannot identify a single Windows audio engine on this setup.";
+        else if (code == 3) error = "This Windows audio engine or Dolby Access version is not supported for MAT.";
+        else error = "MAT capture stopped (code " + std::to_string(code) + ").";
+        if (desktop) {
+          try {
+            last_generation = desktop->last_requested();
+            const auto detail = desktop->reported_error();
+            if (!detail.empty()) error += " " + detail;
+          } catch (const std::exception &e) { error += " " + std::string(e.what()); }
+        }
+        if (code != 3) error += " Restart Sunshine after signing in to start desktop MAT capture again.";
+        CloseHandle(process);
+        process = nullptr;
+        desktop.reset();
+        if (code == 3) encoder_failure = MatEncoderFailure::incompatible;
+        return {error, encoder_failure};
+      }
+      return {};
+    }
+    Failure failure() {
+      std::lock_guard lock(mutex);
+      return failure_locked();
+    }
+    Failure await_launch(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &cancelled) {
+      std::unique_lock lock(mutex);
+      for (;;) {
+        if (cancelled && cancelled()) throw std::runtime_error("Desktop MAT preparation cancelled");
+        if (process || !error.empty()) return failure_locked();
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) throw std::runtime_error("Desktop MAT capture is waiting for Windows startup authorization. Complete authorization and reconnect.");
+        changed.wait_until(lock, (std::min)(deadline, now + std::chrono::milliseconds(20)));
+      }
+    }
+  };
+  class MatCaptureProcess {
+    using State = MatCaptureLaunch;
     std::atomic<std::shared_ptr<State>> state_;
     std::mutex start_mutex_;
 
@@ -78,7 +138,7 @@ namespace spatial_audio {
         }
         if (!mat_installed_image(image)) throw std::runtime_error("MAT capture is missing or outside a protected installation. Reinstall Sunshine.");
         const auto user = session_user();
-        if (user.empty()) throw std::runtime_error("MAT cannot identify the signed-in Windows user.");
+        if (user.empty()) throw std::runtime_error("MAT cannot identify the signed-in Windows user. Sign in and restart Sunshine to start desktop MAT capture.");
         BYTE random[16];
         if (BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) throw std::runtime_error("MAT stop event creation failed.");
         std::wstring event = L"Local\\SunshineMatLiveOwner-";
@@ -136,10 +196,7 @@ namespace spatial_audio {
               error = GetLastError();
             if (SUCCEEDED(com)) CoUninitialize();
           }
-          std::lock_guard lock(state->mutex);
-          state->process = process;
-          if (!process) state->error = error == ERROR_CANCELLED ? "MAT authorization was cancelled. Apply the MAT setting again to retry." :
-                                                                  "MAT capture could not start (Windows error " + std::to_string(error) + ").";
+          state->finish_launch(process, error);
         }).detach();
       }
       catch (const std::exception &e) {
@@ -160,6 +217,7 @@ namespace spatial_audio {
       const auto state = state_.load();
       if (!state) return {};
       std::lock_guard lock(state->mutex);
+      if (!state->failure_locked().message.empty()) return {};
       return state->desktop;
     }
     bool has_object_audio() const {
@@ -173,35 +231,26 @@ namespace spatial_audio {
       return state->process && WaitForSingleObject(state->process, 0) == WAIT_TIMEOUT &&
              GetProcessId(state->process) == pid && native_mat_guard::created(state->process) == created;
     }
-    struct Failure {
-      std::string message;
-      MatEncoderFailure encoder = MatEncoderFailure::none;
-    };
+    using Failure = MatCaptureLaunch::Failure;
     Failure failure() const {
       const auto state = state_.load();
-      if (!state) return {};
+      return state ? state->failure() : Failure{"Desktop MAT capture was not started. Restart Sunshine with objects selected."};
+    }
+    Failure await_launch(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &cancelled) const {
+      const auto state = state_.load();
+      return state ? state->await_launch(deadline, cancelled) : failure();
+    }
+    bool awaiting_launch() const {
+      const auto state = state_.load();
+      if (!state) return false;
       std::lock_guard lock(state->mutex);
-      if (!state->error.empty()) return {state->error, state->encoder_failure};
-      if (state->process && WaitForSingleObject(state->process, 0) == WAIT_OBJECT_0) {
-        DWORD code = 1;
-        if (!GetExitCodeProcess(state->process, &code))
-          state->error = "MAT capture exit status unavailable (Windows error " + std::to_string(GetLastError()) + ").";
-        else if (code == 4) state->error = "MAT cannot identify a single Windows audio engine on this setup.";
-        else if (code == 3) state->error = "This Windows audio engine or Dolby Access version is not supported for MAT.";
-        else {
-          state->error = "MAT capture stopped (code " + std::to_string(code) + ").";
-          if (state->desktop) {
-            const auto detail = state->desktop->reported_error();
-            if (!detail.empty()) state->error += " " + detail;
-          }
-        }
-        CloseHandle(state->process);
-        state->process = nullptr;
-        state->desktop.reset();
-        if (code == 3) state->encoder_failure = MatEncoderFailure::incompatible;
-        return {state->error, state->encoder_failure};
-      }
-      return {};
+      return !state->process && state->error.empty();
+    }
+    ULONG endpoint_generation() const {
+      const auto state = state_.load();
+      if (!state) return 0;
+      std::lock_guard lock(state->mutex);
+      return state->desktop ? state->desktop->last_requested() : state->last_generation;
     }
   };
   inline MatCaptureProcess mat_capture_process;

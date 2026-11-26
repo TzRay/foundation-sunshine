@@ -4,6 +4,7 @@
 #include <windows.h>
 #include "../../src/spatial_audio/stream_ring_source.h"
 #include "../../tools/sonic-mat-live/native_queue.h"
+#include "../../tools/sonic-mat-live/desktop_pcm_capture.h"
 static void *lastAllocation;
 static void *
 ObservedAllocation(HANDLE process, void *address, SIZE_T bytes, DWORD type, DWORD protection) {
@@ -30,6 +31,7 @@ namespace spatial_audio {
 #define mat_auto_pipe mat_test_auto_pipe
 #include "../../src/spatial_audio/native_mat_pipe_source.h"
 #include "../../src/platform/windows/audio_route_state.h"
+#include "../../src/platform/windows/audio_route_pipe.h"
 #include "../../tools/sonic-mat-live/automatic_capture.h"
 #include <atomic>
 #include <iostream>
@@ -53,6 +55,30 @@ SerialIoReuse() {
   handles.client = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
   CheckPipe(handles.client != INVALID_HANDLE_VALUE, "Reusable I/O fixture client");
   mat_capture::PipeIo client, server;
+  // The first barrier read completes on the pipe. The *next* operation hits
+  // the absolute deadline before transfer() runs, as when draining old records.
+  mat_capture::Descriptor descriptor { mat_capture::native_object_source, 1, 2, 3, 4, 7, 42, 10000000 };
+  uint8_t header[mat_capture::descriptor_bytes];
+  mat_capture::encode_descriptor(header, descriptor);
+  CheckPipe(server.transfer(handles.server, header, 8, true, 1000), "Queue restart prefix");
+  bool can_reprepare = false, consumed_prefix = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  uint64_t sequence = 2, qpc = 77;
+  try {
+    mat_capture::restart_barrier([&](void *data, size_t size, bool writing) {
+      if (consumed_prefix) std::this_thread::sleep_until(deadline);
+      const auto remaining = spatial_audio::mat_pipe_time_left(deadline, 2000, false, can_reprepare, "restart timeout");
+      CheckPipe(client.transfer(handles.client, data, DWORD(size), writing, remaining), "Read first restart prefix");
+      consumed_prefix = true;
+    }, sequence, qpc, descriptor);
+    throw std::logic_error("Expired barrier accepted");
+  } catch (const std::runtime_error &e) {
+    CheckPipe(std::string_view(e.what()) == "restart timeout" && consumed_prefix && can_reprepare &&
+      sequence == 2 && qpc == 77, "Draining restart deadline incorrectly blocked or reset the old generation");
+  }
+  try { spatial_audio::mat_pipe_time_left(deadline, 2000, true, can_reprepare, "restart timeout"); }
+  catch (const std::runtime_error &) {}
+  CheckPipe(!can_reprepare, "Cancellation at the same deadline must not request a replacement");
   uint32_t received = 0;
   CheckPipe(!client.transfer(handles.client, &received, sizeof(received), false, 20) && client.error() == ERROR_TIMEOUT,
     "Pending read must time out before event reuse");
@@ -161,7 +187,9 @@ static void
 SourceOwnerDiagnostics() {
   const auto image = native_mat_guard::image(GetCurrentProcess());
   const auto name = L"Local\\SunshineMatStartupFailure-" + std::to_wstring(GetCurrentProcessId());
-  spatial_audio::MatDesktopEndpoint desktop(name, true);
+  spatial_audio::MatCaptureLaunch launch;
+  launch.desktop = std::make_shared<spatial_audio::MatDesktopEndpoint>(name, true);
+  const auto generation = launch.desktop->select(L"test-headphones");
   auto command = L"\"" + image + L"\" --exit-one " + name;
   STARTUPINFOW startup {sizeof(startup)};
   PROCESS_INFORMATION child {};
@@ -171,14 +199,75 @@ SourceOwnerDiagnostics() {
   const auto exit = WaitForSingleObject(child.hProcess, 3000);
   const auto message = spatial_audio::mat_pipe_owner_error(child.hProcess, child.dwProcessId, "publisher", true);
   const auto query_only = spatial_audio::mat_pipe_owner_error(child.hProcess, child.dwProcessId, "audio engine", false);
-  CloseHandle(child.hProcess);
-  CheckPipe(desktop.reported_error() == "test audio source initialization failed",
+  launch.process = child.hProcess;
+  const auto terminal = launch.failure();
+  CheckPipe(!launch.process && !launch.desktop && launch.last_generation == generation &&
+      terminal.message.find("code 1") != std::string::npos &&
+      terminal.message.find("Restart Sunshine") != std::string::npos &&
+      launch.await_launch(std::chrono::steady_clock::now(), {}).message == terminal.message,
+    "Failed capture retained stale process/selection or lost restart instructions");
+  CheckPipe(terminal.message.find("test audio source initialization failed") != std::string::npos,
     "A startup failure before endpoint selection lost its first error on process exit");
   CheckPipe(exit == WAIT_OBJECT_0 && message == "publisher PID " + std::to_string(child.dwProcessId) + " exited with code 1" &&
       query_only == "audio engine PID " + std::to_string(child.dwProcessId) + " exited with code 1" &&
       spatial_audio::mat_pipe_owner_error(GetCurrentProcess(), GetCurrentProcessId(), "publisher", true).empty(),
     "Lost process identity or exit code in pipe diagnostics");
   std::cout << "SOURCE_OWNER " << message << '\n';
+}
+
+static void PendingCaptureLaunch() {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  spatial_audio::MatCaptureLaunch launch;
+  bool cancelled = false, deadline = false;
+  try { launch.await_launch(Clock::now() + 1s, [] { return true; }); }
+  catch (const std::runtime_error &e) { cancelled = std::string_view(e.what()).find("cancelled") != std::string_view::npos; }
+  try { launch.await_launch(Clock::now() + 20ms, {}); }
+  catch (const std::runtime_error &e) { deadline = std::string_view(e.what()).find("authorization") != std::string_view::npos; }
+  CheckPipe(cancelled && deadline, "Pending authorization ignored preparation cancellation/deadline");
+  auto publish = std::thread([&] {
+    Sleep(20);
+    auto process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    launch.finish_launch(process, process ? ERROR_SUCCESS : GetLastError());
+  });
+  const auto result = launch.await_launch(Clock::now() + 1s, {});
+  publish.join();
+  CheckPipe(result.message.empty() && launch.process, "Preparation outran publication of owner identity");
+  spatial_audio::MatCaptureLaunch denied;
+  denied.finish_launch(nullptr, ERROR_CANCELLED);
+  const auto refusal = denied.await_launch(Clock::now(), {}).message;
+  CheckPipe(refusal.find("cancelled") != std::string::npos && refusal.find("Restart Sunshine") != std::string::npos &&
+    denied.await_launch(Clock::now() + 1s, {}).message == refusal && !denied.process,
+    "A new connection changed an explicit authorization refusal");
+}
+
+static void FailedRouteCleanup(bool cancelled) {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  const auto name = LR"(\\.\pipe\SunshineTestMatCleanup-)" + std::to_wstring(GetCurrentProcessId());
+  audio_route::RoutePipeLease lease;
+  lease.pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+    PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4, 4, 0, nullptr);
+  CheckPipe(lease.pipe != INVALID_HANDLE_VALUE, "Create isolated rollback pipe");
+  audio_route::Handle client(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+  CheckPipe(client.get() != INVALID_HANDLE_VALUE, "Open isolated rollback pipe");
+  lease.helper.reset(CreateEventW(nullptr, TRUE, TRUE, nullptr));
+  const auto deadline = Clock::now() + (cancelled ? 1s : -1s);
+  bool rolled_back = false;
+  try { audio_route::wait_for_ack(lease.pipe, lease.helper.get(), deadline, [=] { return cancelled; }); }
+  catch (const std::runtime_error &) {
+    lease.recover_failed_ack([&](auto until) {
+      DWORD available = 0;
+      const bool peeked = PeekNamedPipe(client.get(), nullptr, 0, nullptr, &available, nullptr);
+      const DWORD error = peeked ? ERROR_SUCCESS : GetLastError();
+      CheckPipe(error == ERROR_BROKEN_PIPE && !lease.helper && lease.pipe == INVALID_HANDLE_VALUE,
+        "Recovery must see EOF and release the failed helper before restoring");
+      CheckPipe(until > Clock::now() && until <= Clock::now() + 2s, "Restoration reused expired/cancelled DESCRIBE budget");
+      rolled_back = true;
+    });
+  }
+  lease.close();
+  CheckPipe(rolled_back, "Failed route selection skipped independent cleanup");
 }
 
 static void
@@ -491,6 +580,104 @@ ColdSourceReady(bool cancel) {
   printf("COLD_SOURCE_READY cancel=%u elapsedMs=%llu readyAtReturn=%u recoveryRetained=%u error=%s\n",
     unsigned(cancel), elapsed, unsigned(readyAtReturn), unsigned(source.supports_restart()), error.c_str());
 }
+// Only the PCM device is replaced. Production selection, two-block lookahead,
+// encoded-cycle confirmation, pipe negotiation and descriptor checks all run.
+struct FixturePcmSource {
+  std::wstring id;
+  unsigned rounds = 0;
+  int64_t last = 0;
+  explicit FixturePcmSource(const std::wstring &endpoint): id(endpoint) {
+    if (id == L"missing") throw std::runtime_error("Fixture endpoint unavailable");
+  }
+  const std::wstring &endpoint() const { return id; }
+  uint32_t mask() const { return 3; }
+  int64_t captured_until_qpc() const { return last; }
+  bool next(sonic_live::BedBlock &block, DWORD) {
+    if (rounds == 4) return false;
+    ++rounds;
+    block.firstQpc = last ? last + 1 : receiver::qpc() + 1;
+    block.lastQpc = block.firstQpc + receiver::hz() / 100 - 1;
+    last = block.lastQpc;
+    block.pcm.assign(2 * receiver::frames, 0);
+    return true;
+  }
+};
+static void AbandonedReaderMapping() {
+  const auto name = L"Local\\SunshineMatAbandonedReader-" + std::to_wstring(GetCurrentProcessId());
+  spatial_audio::MatDesktopEndpoint host(name, true), reader(name, false);
+  sonic_live::DesktopPcmReader<FixturePcmSource> capture(L"", &reader);
+  const auto selected = host.select(L"missing");
+  CheckPipe(!capture.next() && host.reported_error() == "Fixture endpoint unavailable", "Recoverable WASAPI failure fixture");
+  audio_route::Handle mutex(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (name + L"-endpoint-lock").c_str()));
+  CheckPipe(bool(mutex), "Open isolated endpoint mutex");
+  DWORD acquired = WAIT_FAILED;
+  std::thread abandoned([&] { acquired = WaitForSingleObject(mutex.get(), 1000); });
+  abandoned.join();
+  CheckPipe(acquired == WAIT_OBJECT_0, "Fixture did not abandon endpoint record");
+  Sleep(25);
+  try { capture.next(); throw std::logic_error("Polling continued after record owner exited"); }
+  catch (const std::runtime_error &e) {
+    CheckPipe(std::string_view(e.what()) == "WASAPI endpoint selection was interrupted" && host.last_requested() == selected,
+      "Abandoned endpoint was mistaken for a retryable WASAPI loss");
+  }
+}
+static void ReselectStaleSource() {
+  const auto stem = L"SunshineMatReselect-" + std::to_wstring(GetCurrentProcessId());
+  spatial_audio::MatDesktopEndpoint host(L"Local\\" + stem, true), reader(L"Local\\" + stem, false);
+  sonic_live::DesktopPcmReader<FixturePcmSource> capture(L"", &reader);
+  Shared shared;
+  const auto first = host.select(L"first");
+  const auto *input = capture.next();
+  CheckPipe(input != nullptr, "First device did not produce initial PCM");
+  const auto prior = input->header.firstQpc;
+  CheckPipe(capture.next() != nullptr, "Second half missing");
+  shared.record_encoded_cycle(true, prior, 42, GetTickCount64());
+  capture.confirm_output(shared.recent_source_qpc(GetTickCount64()));
+  CheckPipe(host.ready(first), "First full source cycle was not confirmed");
+  const auto missing = host.select(L"missing");
+  Sleep(25);
+  CheckPipe(!capture.next() && !capture.has_source(), "Invalid endpoint retained the old source");
+  try { host.ready(missing); throw std::logic_error("Invalid endpoint was accepted"); }
+  catch (const std::runtime_error &e) { CheckPipe(std::string_view(e.what()) == "Fixture endpoint unavailable", "Lost endpoint error"); }
+  Sleep(2050);
+  const auto next = host.select(L"second");
+  input = capture.next();
+  CheckPipe(input != nullptr, "Reselected device did not supply first half cycle");
+  const auto first_qpc = input->header.firstQpc;
+  capture.confirm_output(shared.recent_source_qpc(GetTickCount64()));
+  CheckPipe(!host.ready(next), "First half confirmed a stale publisher after idle");
+  shared.record_encoded_cycle(false, first_qpc, 42, GetTickCount64());
+  capture.confirm_output(shared.recent_source_qpc(GetTickCount64()));
+  CheckPipe(!host.ready(next), "Warm-up output confirmed current endpoint");
+  shared.record_encoded_cycle(true, prior, 42, GetTickCount64());
+  capture.confirm_output(shared.recent_source_qpc(GetTickCount64()));
+  CheckPipe(!host.ready(next), "Previous endpoint confirmed current selection");
+  CheckPipe(capture.next() != nullptr, "Reselected device did not supply second half cycle");
+  shared.record_encoded_cycle(true, first_qpc, 42, GetTickCount64());
+  capture.confirm_output(shared.recent_source_qpc(GetTickCount64()));
+  CheckPipe(host.ready(next) && shared.ready && shared.source_qpc == uint64_t(first_qpc), "Missing current full cycle");
+
+  const auto pipe = LR"(\\.\pipe\SunshineMatLive-reselect-)" + stem;
+  mat_capture::Descriptor descriptor { mat_capture::test_source, GetCurrentProcessId(), GetCurrentProcessId(), 1, 1, 7, 42, uint64_t(receiver::hz()) };
+  std::string server_error;
+  std::thread server([&] { try { Serve(shared, pipe, descriptor); } catch (const std::exception &e) { server_error = e.what(); } });
+  spatial_audio::NativeMatPipeSource source;
+  std::string error;
+  try { source.prepare(fs::path(pipe).string(), fs::path(native_mat_guard::image(GetCurrentProcess())).string(), true, 1000); }
+  catch (const std::exception &e) { error = e.what(); }
+  Broken(shared, "Reselect test complete");
+  server.join();
+  CheckPipe(server_error.empty() && source.supports_restart() && error == "Native MAT descriptor (test/file sources forbidden)",
+    "New complete cycle failed OPN3 negotiation or bypassed authentication");
+
+  host.capture_stopped("Permanent reader retirement");
+  Sleep(25);
+  try { capture.next(); throw std::logic_error("Retired mapping remained in PCM polling"); }
+  catch (const std::runtime_error &e) {
+    CheckPipe(std::string_view(e.what()) == "Permanent reader retirement" && host.last_requested() == next,
+      "Lost selection generation or terminal reader fault");
+  }
+}
 static void
 DeliveryLeaseFailure(bool expireWrite = false) {
   Shared shared;
@@ -643,6 +830,12 @@ Reconnect(bool sourceFailure) {
     catch (const std::runtime_error &) {}
     CheckPipe(contender.can_reprepare() && std::chrono::steady_clock::now() - began < std::chrono::milliseconds(300), "Busy DESCRIBE must be immediately retryable");
     // DESCRIBE/prepare cancellation must release the single lease before PLAY.
+    CloseHandle(client);
+    client = INVALID_HANDLE_VALUE;
+    open();
+    play();
+    // No queued data races the disconnect: the publisher's PeekNamedPipe
+    // observes this disconnect and records its own Win32 error.
     CloseHandle(client);
     client = INVALID_HANDLE_VALUE;
     open();
@@ -932,6 +1125,9 @@ main(int argc, char **argv) {
       return 0;
     }
     SerialIoReuse();
+    PendingCaptureLaunch();
+    FailedRouteCleanup(false);
+    FailedRouteCleanup(true);
     StatusIdentityAndFirstError();
     DrainClock();
     AutomaticLifetime();
@@ -965,6 +1161,8 @@ main(int argc, char **argv) {
     Reconnect(true);
     ColdSourceReady(false);
     ColdSourceReady(true);
+    ReselectStaleSource();
+    AbandonedReaderMapping();
     SourcePrepareBudget(false);
     SourcePrepareBudget(true);
     DeliveryLeaseFailure();

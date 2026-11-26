@@ -30,20 +30,24 @@ namespace spatial_audio {
     std::shared_ptr<MatDesktopEndpoint> selection_;
     ULONG generation_ = 0;
 
-    static void check_process() {
-      const auto failure = mat_capture_process.failure();
+    static void check_process(const MatCaptureProcess::Failure &failure) {
       if (failure.encoder != MatEncoderFailure::none) throw MatEncoderUnavailable(failure.encoder, failure.message);
-      if (!failure.message.empty()) throw std::runtime_error(failure.message);
+      if (!failure.message.empty()) throw MatSourceBlocked(failure.message);
     }
   public:
     DesktopMatSource(const std::string &speaker, const std::string &virtual_speaker, bool play_on_host) {
-      check_process();
+      check_process(mat_capture_process.failure());
       target_ = MatDesktopRoute::resolve(speaker, virtual_speaker, play_on_host);
     }
     void ensure_ready(Pipe pipe, Deadline deadline, const Cancelled &cancelled) override {
-      check_process();
+      check_process(mat_capture_process.await_launch(deadline, cancelled));
+      require((!cancelled || !cancelled()) && std::chrono::steady_clock::now() < deadline,
+        "Desktop MAT preparation expired or was cancelled before endpoint selection");
       auto desktop = mat_capture_process.desktop_selection();
-      require(desktop != nullptr, "Desktop MAT source is not ready");
+      if (!desktop) {
+        check_process(mat_capture_process.failure());
+        throw MatSourceBlocked("Desktop MAT capture is unavailable. Restart Sunshine to retry.");
+      }
       if (pipe == Pipe::acquire) {
         selection_ = desktop;
         generation_ = desktop->select(std::wstring(target_.endpoint.begin(), target_.endpoint.end()));
@@ -51,7 +55,7 @@ namespace spatial_audio {
       require(desktop == selection_ && generation_, "Desktop MAT source changed before transport recovery");
       if (pipe == Pipe::reuse) generation_ = desktop->retry_reader(generation_);
       while (!desktop->ready(generation_)) {
-        check_process();
+        check_process(mat_capture_process.failure());
         require(mat_capture_process.desktop_selection() == desktop, "Desktop MAT source changed during endpoint preparation");
         require(!cancelled || !cancelled(), "Desktop MAT endpoint selection cancelled");
         require(std::chrono::steady_clock::now() < deadline, "No PCM from the selected desktop audio endpoint");

@@ -569,7 +569,8 @@ static void SourceGenerationChange() {
   struct Pipe: TestSource {
     bool reusable = true, allowed = true, alive = true;
     bool owners_alive() const { return alive; }
-    bool restart() {
+    bool restart(Clock::time_point until) {
+      Check(until <= Clock::now() + 10s);
       if (reusable) n = 0;
       return reusable;
     }
@@ -594,6 +595,13 @@ static void SourceGenerationChange() {
     void verify(const spatial_audio::NativeMatPipeSource &) const override {}
   };
   const auto active = [] { return false; };
+  Pipe expired;
+  bool timed_out = false;
+  try {
+    spatial_audio::recover_mat_pipe(expired, Clock::now() - 1ms, active, [&](auto, const auto &) { ++wakes; }, [] {});
+  } catch (const spatial_audio::MatSourceBlocked &) { Check(false); }
+    catch (const std::runtime_error &) { timed_out = true; }
+  Check(timed_out && !expired.stopped && wakes == 0);
   const auto wake = [&](auto until, const auto &cancelled) { Check(until == deadline && !cancelled()); ++wakes; };
   Check(!spatial_audio::recover_mat_pipe(*source, deadline, active, wake, [] {}) && wakes == 0 && !source->stopped);
   Pipe race;

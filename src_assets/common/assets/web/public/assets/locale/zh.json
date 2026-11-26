@@ -1807,7 +1807,7 @@
     "loading_latest": "正在检查最新版本...",
     "new_pre_release": "有新的预发布版本。",
     "new_stable": "有新的稳定版",
-    "startup_errors": "<b>注意：</b>Sunshine 启动时发现了一些问题，建议在串流前先修好。",
+    "startup_errors": "<b>注意！</b>Sunshine 启动时发现了以下问题。<b>强烈建议</b>在开始串流前修复这些问题。",
     "update_available": "发现新版本",
     "update_details": "更新内容",
     "update_download_confirm": "即将在浏览器中打开更新下载页面，是否继续？",

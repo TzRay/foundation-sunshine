@@ -14,6 +14,7 @@
 #include <optional>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 #include <d3dcompiler.h>
 #include <directxmath.h>
@@ -483,18 +484,9 @@ namespace platf::dxgi {
         }
         const auto submit_start = vram_timing_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 
-        gpu_timing_sample_t gpu_timing_sample;
-        gpu_timing_sample_t *gpu_timing = nullptr;
-        // D3D11 timestamps cannot identify the time spent on the separate VPE engine.
-        if (vram_timing_enabled && !(vpe_eligible && vpe_converter->available()) &&
-            begin_gpu_timing_sample(gpu_timing_sample)) {
-          gpu_timing = &gpu_timing_sample;
-          gpu_timing->borrowed_vdd = img.borrowed_vdd_texture;
-        }
-
-        bool capture_mutex_released = false;
+        bool capture_mutex_owned = true;
         auto release_capture_mutex = [&]() -> bool {
-          if (capture_mutex_released) {
+          if (!std::exchange(capture_mutex_owned, false)) {
             return true;
           }
           bool released = false;
@@ -504,9 +496,23 @@ namespace platf::dxgi {
           else {
             released = SUCCEEDED(img_ctx.encoder_mutex->ReleaseSync(encoder_release_key));
           }
-          capture_mutex_released = released;
           return released;
         };
+        auto release_on_exit = util::fail_guard([&] { release_capture_mutex(); });
+
+        gpu_timing_sample_t gpu_timing_sample;
+        gpu_timing_sample_t *gpu_timing = nullptr;
+        // D3D11 timestamps cannot identify the time spent on the separate VPE engine.
+        if (vram_timing_enabled && !(vpe_eligible && vpe_converter->available()) &&
+            begin_gpu_timing_sample(gpu_timing_sample)) {
+          gpu_timing = &gpu_timing_sample;
+          gpu_timing->borrowed_vdd = img.borrowed_vdd_texture;
+        }
+        // A rejected filter never writes the draw timestamps. Close the query
+        // interval, but do not enqueue an incomplete sample for polling.
+        auto cancel_timing = util::fail_guard([&] {
+          if (gpu_timing) device_ctx->End(gpu_timing->disjoint.get());
+        });
 
         ID3D11Texture2D *conversion_input_texture = img_ctx.encoder_texture.get();
         ID3D11ShaderResourceView *conversion_input_srv = img_ctx.encoder_input_res.get();
@@ -540,13 +546,11 @@ namespace platf::dxgi {
           auto source_contract = filter_capture_contract;
           source_contract.require_private_handoff = false;
           if (!frame_satisfies_capture_contract(source_contract, img.frame_desc)) {
-            release_capture_mutex();
             BOOST_LOG(error) << "Pre-encode filter rejected captured frame contract"sv;
             update_enhancement_runtime_status(false, "capture_contract_mismatch");
             return -1;
           }
           if (!prepare_filter_handoff(img_ctx.encoder_texture.get(), img.frame_desc)) {
-            release_capture_mutex();
             update_enhancement_runtime_status(false, "filter_handoff_failed");
             return -1;
           }
@@ -729,7 +733,6 @@ namespace platf::dxgi {
 
         // Release encoder mutex to allow capture code to reuse this image.
         if (!release_capture_mutex()) {
-          finish_gpu_timing_sample(gpu_timing, std::move(gpu_timing_sample));
           return -1;
         }
         if (vram_timing_enabled) {
@@ -740,6 +743,7 @@ namespace platf::dxgi {
         if (hdr_analysis_source) {
           dispatch_hdr_analysis(hdr_analysis_source, gpu_timing);
         }
+        cancel_timing.disable();
         finish_gpu_timing_sample(gpu_timing, std::move(gpu_timing_sample));
       }
 

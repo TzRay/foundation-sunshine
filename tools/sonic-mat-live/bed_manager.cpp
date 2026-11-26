@@ -8,6 +8,7 @@
 #include "../../src/spatial_audio/mat_applied_config.h"
 #include "managed_capture.h"
 #include "mat_manager_policy.h"
+#include "manager_message.h"
 #include "../../src/spatial_audio/mat_manager_control.h"
 #include "native_access.h"
 #include <comdef.h>
@@ -51,6 +52,12 @@ namespace {
     for (unsigned char c : s) {
       if (c == '"' || c == '\\') out += '\\';
       if (c >= 32) out += char(c);
+      else {
+        constexpr char hex[] = "0123456789abcdef";
+        out += "\\u00";
+        out += hex[c >> 4];
+        out += hex[c & 15];
+      }
     }
     return out + '"';
   }
@@ -313,9 +320,11 @@ RunBedManager(int argc, wchar_t **argv) {
   Engine audio;
   std::wstring endpointId;
   std::string sourceKind = "bed";
-  bool childReady = false;
+  bool childReady = false, childStopTimedOut = false;
   auto stop_child = [&](bool replace = false) {
     if (!child) return;
+    if (childStopTimedOut && WaitForSingleObject(child, 0) != WAIT_OBJECT_0)
+      throw std::runtime_error("Previous MAT capture cleanup incomplete");
     const auto signal = replace ? childStop + L"-replace" : childStop;
     for (int n = 0; n < 50 && WaitForSingleObject(child, 0) == WAIT_TIMEOUT; ++n) {
       HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, signal.c_str());
@@ -326,7 +335,8 @@ RunBedManager(int argc, wchar_t **argv) {
       }
       Sleep(100);
     }
-    require(WaitForSingleObject(child, 15000) == WAIT_OBJECT_0, "Capture did not stop; left running, no forced termination");
+    childStopTimedOut = WaitForSingleObject(child, 15000) != WAIT_OBJECT_0;
+    require(!childStopTimedOut, "Capture did not stop; left running, no forced termination");
     CloseHandle(child);
     child = nullptr;
     childReady = false;
@@ -439,6 +449,7 @@ RunBedManager(int argc, wchar_t **argv) {
         const auto applied = spatial_audio::MatConfigPublication::read(config, hostGeneration.pid, hostGeneration.created);
         sourceKind = applied ? applied->mode : "";
         if (applied) appliedHost = hostGeneration;
+        if (childStopTimedOut) stop_child();
         if (!applied) {
           status = "waiting_host";
         }
@@ -538,9 +549,14 @@ RunBedManager(int argc, wchar_t **argv) {
         }
       }
       catch (const std::exception &e) {
-        stop_child(source_enabled);
         status = "error";
-        error = e.what();
+        error = sonic_live::manager_message_utf8(e.what());
+        try {
+          stop_child(source_enabled);
+        } catch (const std::exception &cleanup) {
+          cleanup_blocked = true;
+          error += "; " + sonic_live::manager_message_utf8(cleanup.what());
+        }
       }
       if (status != lastState || error != lastError) {
         printf("MANAGER state=%s error=%s endpoint=%ls\n", status.c_str(), error.c_str(), endpointId.c_str());

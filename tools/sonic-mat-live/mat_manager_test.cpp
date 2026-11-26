@@ -1,6 +1,8 @@
+#include "manager_message.h"
 // Default: own-process tests, no installed task/audio engine/endpoint touched.
 // --request-installed explicitly exercises the production control handshake.
 #include "../../src/spatial_audio/mat_manager_control.h"
+#include "../../src/spatial_audio/mat_desktop_endpoint.h"
 #include "../../src/spatial_audio/mat_applied_config.h"
 #include "mat_manager_policy.h"
 #include "managed_capture.h"
@@ -35,6 +37,22 @@ static void policy() {
   check(action.stop_child && !action.reset_failure, "Disabled MAT or absent host must stop capture even on demand");
   action = sonic_live::mat_manager_action(L"", old, false, true);
   check(!action.stop_child && action.reset_failure, "Cold capture must start");
+}
+
+static void interrupted_selection() {
+  const auto name = L"Local\\sunshine-test-selection-" + std::to_wstring(GetCurrentProcessId());
+  spatial_audio::MatDesktopEndpoint selection(name, true);
+  const auto generation = selection.select(L"fixture");
+  const auto mutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (name + L"-endpoint-lock").c_str());
+  check(mutex != nullptr, "Open fixture selection lock");
+  DWORD wait = WAIT_FAILED;
+  std::thread writer([&] { wait = WaitForSingleObject(mutex, 1000); });
+  writer.join();  // Exiting while holding the fixture mutex models an interrupted publication.
+  CloseHandle(mutex);
+  check(wait == WAIT_OBJECT_0 && selection.active().empty(), "Retire interrupted selection");
+  bool failed = false;
+  try { selection.ready(generation); } catch (const std::runtime_error &e) { failed = selection.reported_error() == e.what(); }
+  check(failed && selection.reported_error() == "WASAPI endpoint selection was interrupted", "Preserve interruption reason");
 }
 
 static void applied_settings() {
@@ -186,6 +204,9 @@ int main(int argc, char **argv) {
     }
     check(argc == 1, "Unexpected test option");
     policy();
+    interrupted_selection();
+    check(sonic_live::manager_message_utf8("\xd6\xd0\xce\xc4", 936) == "\xe4\xb8\xad\xe6\x96\x87" &&
+      sonic_live::manager_message_utf8("\xe4\xb8\xad\xe6\x96\x87", 936) == "\xe4\xb8\xad\xe6\x96\x87", "Localized manager diagnostic");
     applied_settings();
     managed_source_changes();
     events();

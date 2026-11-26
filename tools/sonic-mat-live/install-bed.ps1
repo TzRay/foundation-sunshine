@@ -18,6 +18,9 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/mat-service.ps1"
 . "$PSScriptRoot/release-install.ps1"
 $install = (Resolve-Path -LiteralPath $InstallRoot).ProviderPath
+Assert-MatMaintenanceLocation $install $PSScriptRoot
+$fullHost = [bool]$HostPackage
+if ($fullHost) { [void](Get-MatServiceTarget $install) }
 $config = Join-Path $install 'config/sunshine.conf'
 Assert-MatProtectedPath $config
 foreach ($parent in 'tools','assets') { Assert-MatProtectedPath (Join-Path $install $parent) }
@@ -34,11 +37,11 @@ try {
         Undo-MatInstallation $install $unfinished
         [IO.File]::Delete($pending)
     }
-    $approved = Read-MatRelease $ApprovedManifest
+    $approved = Read-MatRelease $ApprovedManifest -FullHost:$fullHost
     $previous = Read-MatRelease $PreviousManifest -Baseline
     $same = $false
-    try { Assert-MatRelease $install $approved; $same=$true }
-    catch { Assert-MatRelease $install $previous }
+    try { Assert-MatRelease $install $approved -FullHost:$fullHost; $same=$true }
+    catch { Assert-MatRelease $install $previous -FullHost:$fullHost }
     if (!$HostPackage -and !$same) {
         $beforeHost = @($previous.Files.Keys | Where-Object { $_ -notlike 'tools/mat-capture/*' })
         $afterHost = @($approved.Files.Keys | Where-Object { $_ -notlike 'tools/mat-capture/*' })
@@ -76,7 +79,7 @@ try {
         $originalRelease = if ($same) { $approved } else { $previous }
         Assert-MatSavedTask $task $install $originalRelease
     }
-    $journal = [ordered]@{installRoot=$install; running=$running; taskExisted=[bool]$task; taskRunning=$task.State -eq 'Running'
+    $journal = [ordered]@{installRoot=$install; fullHost=$fullHost; running=$running; taskExisted=[bool]$task; taskRunning=$task.State -eq 'Running'
         manageTask=($settings.Source -ne 'objects' -or [bool]$task)}
     if ($task) { Export-ScheduledTask -TaskName $task.TaskName -TaskPath '\' | Set-Content -LiteralPath (Join-Path $out 'task.xml') -Encoding unicode }
     $baseline = if ($same) { $ApprovedManifest } else { $PreviousManifest }
@@ -89,6 +92,7 @@ try {
     [IO.File]::Move($marker,$pending)
     try {
         if ($running) { Stop-MatHost $install }
+        elseif ($fullHost) { Wait-MatHostExit $install }
         if ($task) { Suspend-MatPcmTask }
         if (!$same) { Switch-MatRelease $install $stage (Join-Path $out 'previous') -RuntimeOnly:(!$HostPackage) }
         Assert-MatRelease $install $approved
@@ -97,7 +101,7 @@ try {
         if ($journal.manageTask) {
             Install-MatPcmTask $install $config $out
         }
-        $result = Confirm-MatInstallation $install $settings $running ([bool]($VerifyRunning -or $Python))
+        $result = Confirm-MatInstallation $install $settings $running ([bool]($VerifyRunning -or $Python)) -FullHost:$fullHost
         if ($Python) {
             & "$PSScriptRoot/verify-managed-bed.ps1" -Config $config -Build $PSScriptRoot -Python $Python -Output (Join-Path $out 'verification') -Seconds $VerifySeconds -SourceTones:$SourceTones
         }

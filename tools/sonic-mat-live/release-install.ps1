@@ -69,7 +69,7 @@ function Get-MatInstallSettings([string]$Config,[string]$Install,[bool]$Running,
     if ($enabled -and !$disk.Audio) { throw 'stream_audio is disabled in the saved host configuration' }
     return [pscustomobject]@{ Source=$mode; Enabled=$enabled; Sink=$sink; Changes=$changes }
 }
-function Confirm-MatInstallation([string]$Install,$Settings,[bool]$WasRunning,[bool]$VerifyRunning) {
+function Confirm-MatInstallation([string]$Install,$Settings,[bool]$WasRunning,[bool]$VerifyRunning,[switch]$FullHost) {
     $config = Join-Path $Install 'config/sunshine.conf'
     $verify = Join-Path $Install 'tools/mat-capture/verify-install.ps1'
     $disk = Get-MatDiskSettings $config
@@ -91,17 +91,22 @@ function Confirm-MatInstallation([string]$Install,$Settings,[bool]$WasRunning,[b
         [void](Wait-MatManager $applied $state $stateFile)
     }
     $identity = & $verify -InstallRoot $Install -Source $applied.Source
-    return [pscustomobject]@{result='verified-running'; host=$applied; components=$identity}
+    $result = [pscustomobject]@{result='verified-running'; host=$applied; components=$identity}
+    if ($FullHost) { $result | Add-Member -NotePropertyName serviceWrapper -NotePropertyValue (Get-MatRunningWrapperIdentity $Install) }
+    return $result
 }
 function Undo-MatInstallation([string]$Install,[string]$Transaction) {
     Assert-MatProtectedPath $Transaction
     $previous = Read-MatRelease (Join-Path $Transaction 'previous.json') -Baseline
-    Assert-MatRestoreSource $Install (Join-Path $Transaction 'previous') $previous
     $journal = Get-Content -LiteralPath (Join-Path $Transaction 'journal.json') -Raw | ConvertFrom-Json
     if ($journal.installRoot -ne $Install) { throw 'Rollback record belongs to another Sunshine installation' }
+    $fullHost = [bool]$journal.fullHost
+    if ($fullHost) { [void](Get-MatServiceTarget $Install) }
+    Assert-MatRestoreSource $Install (Join-Path $Transaction 'previous') $previous -FullHost:$fullHost
     if (Get-MatServiceRunning) { Stop-MatHost $Install }
+    elseif ($fullHost) { Wait-MatHostExit $Install }
     if ($journal.manageTask) { Suspend-MatPcmTask }
-    Restore-MatRelease $Install (Join-Path $Transaction 'previous') (Join-Path $Transaction 'withdrawn') $previous
+    Restore-MatRelease $Install (Join-Path $Transaction 'previous') (Join-Path $Transaction 'withdrawn') $previous -FullHost:$fullHost
     $config = Join-Path $Install 'config/sunshine.conf'
     [IO.File]::WriteAllBytes($config,[IO.File]::ReadAllBytes((Join-Path $Transaction 'sunshine.conf.before')))
     if ($journal.manageTask) {
@@ -113,6 +118,7 @@ function Undo-MatInstallation([string]$Install,[string]$Transaction) {
     if ($journal.running) {
         Start-MatHost
         $restored = Wait-MatPublication $config $Install
+        if ($fullHost) { [void](Get-MatRunningWrapperIdentity $Install) }
         $disk = Get-MatDiskSettings $config
         if ($restored.Source -ne $disk.Source -or $restored.Enabled -ne $disk.Enabled -or $restored.Sink -cne $disk.Sink) {
             throw 'Restored host did not apply the original MAT configuration'

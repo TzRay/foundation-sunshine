@@ -12,14 +12,37 @@ function Get-MatServiceRunning {
     if ($state -notin 'Stopped','Running') { throw "SunshineService is $state" }
     return $state -eq 'Running'
 }
+function Get-MatServiceTarget([string]$InstallRoot) {
+    $wrapper = [IO.Path]::GetFullPath((Join-Path $InstallRoot 'tools/sunshinesvc.exe'))
+    $service = Get-CimInstance Win32_Service -Filter "Name='SunshineService'" -ErrorAction Stop
+    if (!$service -or $service.PathName.Trim().Trim('"') -ne $wrapper) {
+        throw "SunshineService does not run the selected installation's wrapper: $wrapper"
+    }
+    return $service
+}
+function Get-MatWrapperProcesses([string]$InstallRoot) {
+    $path = Join-Path $InstallRoot 'tools/sunshinesvc.exe'
+    Get-Process -Name sunshinesvc -ErrorAction SilentlyContinue | Where-Object Path -eq $path
+}
+function Get-MatRunningWrapperIdentity([string]$InstallRoot) {
+    $service = Get-MatServiceTarget $InstallRoot
+    $wrapper = Get-MatWrapperProcesses $InstallRoot | Where-Object Id -eq $service.ProcessId
+    if (!$wrapper) { throw 'The running service PID does not identify the approved wrapper' }
+    return [pscustomobject]@{Id=$wrapper.Id; Created=$wrapper.StartTime.ToFileTimeUtc()}
+}
+function Wait-MatHostExit([string]$InstallRoot) {
+    # SCM can publish SERVICE_STOPPED before sunshinesvc exits. Its child
+    # sunshine.exe has a separate lifetime and owns the MAT publication.
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    while ((Get-MatWrapperProcesses $InstallRoot) -or (Get-MatHostIdentity $InstallRoot)) {
+        if ([DateTime]::UtcNow -ge $deadline) { throw 'Sunshine service wrapper or host worker did not exit normally' }
+        Start-Sleep -Milliseconds 200
+    }
+}
 function Stop-MatHost([string]$InstallRoot) {
     Stop-Service SunshineService
     (Get-Service SunshineService).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20))
-    $deadline = [DateTime]::UtcNow.AddSeconds(20)
-    while (Get-MatHostIdentity $InstallRoot) {
-        if ([DateTime]::UtcNow -ge $deadline) { throw 'Sunshine did not exit normally' }
-        Start-Sleep -Milliseconds 200
-    }
+    Wait-MatHostExit $InstallRoot
 }
 function Start-MatHost { Start-Service SunshineService }
 

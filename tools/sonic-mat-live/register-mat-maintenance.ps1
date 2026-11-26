@@ -11,6 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/deployment.ps1"
 . "$PSScriptRoot/release-files.ps1"
+Assert-MatMaintenanceLocation $InstallRoot $PSScriptRoot
 foreach ($name in 'register-mat-maintenance.ps1','install-bed.ps1','deployment.ps1','release-files.ps1','release-install.ps1','mat-service.ps1','deploy-approved-release.ps1') {
     Assert-MatProtectedPath (Join-Path $PSScriptRoot $name)
 }
@@ -23,7 +24,7 @@ $previous = Join-Path $profileDir 'previous.json'
 # The two digests come from the administrator's independent release record.
 Copy-MatApprovedFile (Resolve-Path -LiteralPath $ApprovedManifest).ProviderPath $approved $ApprovedSha256
 Copy-MatApprovedFile (Resolve-Path -LiteralPath $PreviousManifest).ProviderPath $previous $PreviousSha256
-[void](Read-MatRelease $approved)
+[void](Read-MatRelease $approved -FullHost:([bool]$HostPackage))
 [void](Read-MatRelease $previous -Baseline)
 $releaseConfig = @{
     Build=(Resolve-Path -LiteralPath $Build).ProviderPath; InstallRoot=$install

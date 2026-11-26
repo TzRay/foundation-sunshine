@@ -1631,7 +1631,7 @@ namespace rtsp_stream {
 
   struct mat_live_response_headers_t {
     std::string live_epoch, live_domain, live_ssrc;
-    OPTION_ITEM codec {}, carrier {}, clock {}, crypto {}, epoch {}, domain {}, recovery {}, ssrc {};
+    OPTION_ITEM codec {}, carrier {}, clock {}, crypto {}, epoch {}, domain {}, recovery {}, ssrc {}, background {};
     mat_live_response_headers_t(const launch_session_t &session) {
       if (session.mat_live_selected && session.mat_live) {
         live_epoch = std::to_string(session.mat_live->profile.epoch);
@@ -1662,6 +1662,11 @@ namespace rtsp_stream {
             ssrc.option = const_cast<char *>("X-SS-Mat-Live-Ssrc");
             ssrc.content = live_ssrc.data();
             recovery.next = &ssrc;
+            if (session.mat_live->background_selected) {
+              background.option = const_cast<char *>("X-SS-Mat-Background-Pause");
+              background.content = const_cast<char *>("1");
+              ssrc.next = &background;
+            }
           }
         }
         return;
@@ -1880,6 +1885,8 @@ namespace rtsp_stream {
             return;
           }
           config.audio.mat_live_recovery = session.mat_live->recovery_selected = recovery == "2" ? 2 : recovery == "1" ? 1 : 0;
+          config.audio.mat_background_pause = session.mat_live->background_selected =
+            config.audio.mat_live_recovery == 2 && value("x-ml-audio.mat-background-pause") == "1";
           config.audio.packetDuration = 1;  // FEC transport tick; media PTS is in the authenticated envelope.
         }
         else if (codecStr.starts_with("mat-")) {

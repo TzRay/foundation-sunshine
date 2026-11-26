@@ -26,7 +26,7 @@ namespace spatial_transport {
     LI_MAT_LIVE_PROFILE profile {};
     std::unique_ptr<spatial_audio::EncodedAudioSource> source;
     std::atomic<bool> started { false };
-    bool recovery_supported = false;
+    bool recovery_supported = false, background_selected = false;
     unsigned recovery_selected = 0;
     uint32_t ssrc = 0;
     std::function<bool()> source_cancelled;
@@ -40,6 +40,7 @@ namespace spatial_transport {
       next->ssrc = new_ssrc;
       next->recovery_supported = recovery_supported;
       next->recovery_selected = recovery_selected;
+      next->background_selected = background_selected;
       next->source_cancelled = std::move(cancelled);
       next->reservation = std::move(reservation);
       next->capture = std::move(capture);
@@ -88,7 +89,7 @@ namespace spatial_transport {
            "\r\na=x-ss-audio.mat-live-epoch:" +
            std::to_string(s.profile.epoch) +
            "\r\na=x-ss-audio.mat-live-domain:" + std::to_string(s.profile.domain) + "\r\n" +
-           (s.recovery_supported ? "a=x-ss-audio.mat-live-recovery:1\r\na=x-ss-audio.mat-live-recovery-v2:1\r\n" : "");
+           (s.recovery_supported ? "a=x-ss-audio.mat-live-recovery:1\r\na=x-ss-audio.mat-live-recovery-v2:1\r\na=x-ss-audio.mat-background-pause:1\r\n" : "");
   }
   inline bool
   accept_live(const LiveSession *s, const std::string &version, const std::string &carrier, const std::string &clock,

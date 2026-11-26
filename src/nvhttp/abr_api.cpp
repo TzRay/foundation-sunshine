@@ -1,4 +1,5 @@
 #include "abr_api.h"
+#include "abr_feedback.h"
 
 #include <algorithm>
 #include <sstream>
@@ -105,7 +106,7 @@ namespace nvhttp::abr_api {
     json resp_json;
     resp_json["supported"] = caps.supported;
     resp_json["version"] = caps.version;
-    resp_json["features"] = json::array({ "llm_ai", "game_aware", "fallback_threshold", "bitrate_cap" });
+    resp_json["features"] = json::array({ "llm_ai", "game_aware", "fallback_threshold", "bitrate_cap", "packet_sample_v2" });
     resp_json["llmEnabled"] = ai::isAiEnabled();
     resp_json["hostMaxBitrate"] = host_max_bitrate_kbps();
 
@@ -264,16 +265,15 @@ namespace nvhttp::abr_api {
       ss << request->content.rdbuf();
       auto body = json::parse(ss.str());
 
-      abr::network_feedback_t feedback;
-      feedback.packet_loss = body.value("packetLoss", 0.0);
-      feedback.rtt_ms = body.value("rttMs", 0.0);
-      feedback.decode_fps = body.value("decodeFps", 0.0);
-      feedback.dropped_frames = body.value("droppedFrames", 0);
-      feedback.current_bitrate_kbps = body.value("currentBitrate", 0);
+      auto feedback = parse_feedback(body);
+      if (!feedback) {
+        response->write(web::StatusCode::bad_request, R"({"error":"Invalid ABR packet sample"})", headers);
+        return;
+      }
 
-      auto action = abr::process_feedback(client_name, feedback);
+      auto action = abr::process_feedback(client_name, *feedback);
       bool bitrate_applied = true;
-      if (action.new_bitrate_kbps > 0) {
+      if (action.new_bitrate_kbps > 0 && !feedback->packets) {
         video::dynamic_param_t param;
         param.type = video::dynamic_param_type_e::BITRATE;
         param.value.int_value = action.new_bitrate_kbps;
@@ -286,7 +286,7 @@ namespace nvhttp::abr_api {
       if (action.new_bitrate_kbps > 0 && bitrate_applied) {
         resp_json["newBitrate"] = action.new_bitrate_kbps;
       }
-      resp_json["bitrateApplied"] = bitrate_applied;
+      resp_json["bitrateApplied"] = !feedback->packets && bitrate_applied;
       if (!bitrate_applied) {
         resp_json["bitrateApplyError"] = "Failed to apply ABR bitrate update to the active session";
       }

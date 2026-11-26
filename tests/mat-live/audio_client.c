@@ -85,7 +85,7 @@ static int audio_init(int config,POPUS_MULTISTREAM_CONFIGURATION opus,void* ctx,
     if (paced_cycles) {
         LI_MAT_PLAYBACK_CALLBACKS callbacks = {0};
         callbacks.cycle = cycle; callbacks.end = end;
-        LiSetMatPlaybackCallbacks(&callbacks);
+        LiSetMatPlaybackCallbacksEx(&callbacks, sizeof(callbacks));
         return 0;
     }
     MockCapabilities caps={1,1,1,1};uint64_t now=GetTickCount64();
@@ -95,7 +95,7 @@ static int audio_init(int config,POPUS_MULTISTREAM_CONFIGURATION opus,void* ctx,
     received_digest=EVP_MD_CTX_create();
     if(!output||!received_digest||!EVP_DigestInit_ex(received_digest,EVP_sha256(),NULL)){cleanup();return -1;}
     LI_MAT_PLAYBACK_CALLBACKS callbacks = { .cycle = cycle, .end = end };
-    LiSetMatPlaybackCallbacks(&callbacks);
+    LiSetMatPlaybackCallbacksEx(&callbacks, sizeof(callbacks));
     return 0;
 }
 static void cleanup(void){
@@ -104,7 +104,7 @@ static void cleanup(void){
         if (opus_library) FreeLibrary(opus_library);
         return;
     }
-    LiSetMatPlaybackCallbacks(NULL);if (paced_cycles) return;if(output){mock_output_stop(output);output_stats=mock_output_poll(output,GetTickCount64());mock_output_free(output);output=NULL;}
+    LiSetMatPlaybackCallbacksEx(NULL, 0);if (paced_cycles) return;if(output){mock_output_stop(output);output_stats=mock_output_poll(output,GetTickCount64());mock_output_free(output);output=NULL;}
     mock_device_close(&device);EVP_MD_CTX_destroy(received_digest);received_digest=NULL;}
 static void noop(void){}
 static void forbidden_decode(char* p,int n){(void)p;(void)n;InterlockedIncrement(&decode_calls);terminate(-1);}

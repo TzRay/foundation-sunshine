@@ -67,6 +67,7 @@ namespace abr {
       std::max(raw.decode_fps, 0.0),
       std::max(raw.dropped_frames, 0),
       std::max(raw.current_bitrate_kbps, 0),
+      raw.packets,
     };
   }
 
@@ -319,8 +320,11 @@ namespace abr {
                        std::chrono::steady_clock::now() - it->timestamp)
                        .count();
       feedback_ss << "- [" << elapsed << "s ago] "
-                  << "loss=" << it->feedback.packet_loss << "%, "
-                  << "rtt=" << it->feedback.rtt_ms << "ms, "
+                  << "loss=";
+      if (it->feedback.packets && !it->feedback.packets->expected) feedback_ss << "unknown";
+      else feedback_ss << it->feedback.packet_loss << "%";
+      if (it->feedback.packets && !it->feedback.packets->trusted) feedback_ss << " (insufficient packet sample)";
+      feedback_ss << ", rtt=" << it->feedback.rtt_ms << "ms, "
                   << "fps=" << it->feedback.decode_fps << ", "
                   << "dropped=" << it->feedback.dropped_frames << ", "
                   << "bitrate=" << it->feedback.current_bitrate_kbps << "Kbps\n";
@@ -688,11 +692,34 @@ namespace abr {
     }
 
     const auto &latest = it->second.recent_feedback.back().feedback;
-    return reported_loss_t { latest.packet_loss, latest.dropped_frames };
+    return reported_loss_t { latest.packets && !latest.packets->expected ? std::nullopt : std::optional(latest.packet_loss), latest.dropped_frames };
+  }
+
+  // Wait for a subsequent accepted frame to establish any delivery gap. A
+  // single unexplained skip is diagnostic. A missing whole block corroborates
+  // a skip, as do repeated gaps with raw loss or a rising RTT.
+  static bool
+  delivery_congested(const session_state_t &state) {
+    const auto &last = state.recent_feedback.back();
+    if (!last.feedback.dropped_frames) return false;
+    unsigned gaps = 0;
+    bool raw_loss = false, incomplete = false, rising_rtt = false;
+    double previous_rtt = 0;
+    for (const auto &tick : state.recent_feedback) {
+      if (!tick.feedback.packets || last.timestamp - tick.timestamp > std::chrono::seconds(4)) continue;
+      gaps += tick.feedback.dropped_frames > 0;
+      raw_loss |= tick.feedback.packets->missing > 0;
+      incomplete |= tick.feedback.packets->coverage_gaps > 0;
+      double rtt = tick.feedback.rtt_ms;
+      rising_rtt |= previous_rtt > 0 && rtt >= previous_rtt + 15 && rtt >= previous_rtt * 1.5;
+      if (rtt > 0) previous_rtt = rtt;
+    }
+    return incomplete || last.feedback.dropped_frames >= 3 || gaps >= 3 ||
+           (gaps >= 2 && (raw_loss || rising_rtt));
   }
 
   action_t
-  process_feedback(const std::string &client_name, const network_feedback_t &raw_feedback) {
+  process_feedback(const std::string &client_name, const network_feedback_t &raw_feedback, std::chrono::steady_clock::time_point now) {
     auto feedback = sanitize_feedback(raw_feedback);
 
     std::lock_guard lock(sessions_mutex);
@@ -703,7 +730,15 @@ namespace abr {
     }
 
     auto &state = it->second;
-    auto now = std::chrono::steady_clock::now();
+    if (feedback.packets) {
+      auto &sample = *feedback.packets;
+      sample.trusted &= sample.expected >= minimum_packet_sample && sample.missing <= sample.expected && !sample.coverage_gaps;
+      feedback.packet_loss = sample.expected ? 100.0 * sample.missing / sample.expected : 0.0;
+      if (sample.reset_window || (!state.recent_feedback.empty() && now - state.recent_feedback.back().timestamp > std::chrono::seconds(4))) {
+        state.recent_feedback.clear();
+        state.stable_ticks = state.consecutive_high_loss = 0;
+      }
+    }
 
     // Update current bitrate from client report, clamped to session range
     if (feedback.current_bitrate_kbps > 0) {
@@ -742,8 +777,12 @@ namespace abr {
     auto since_last_fallback = std::chrono::duration_cast<std::chrono::seconds>(now - state.last_fallback_time).count();
     bool can_fallback = since_last_fallback >= session_state_t::FALLBACK_INTERVAL_SECONDS;
 
+    bool trusted = !feedback.packets || feedback.packets->trusted;
+    bool damage = feedback.packets && delivery_congested(state);
+    if (!trusted || (feedback.packets && feedback.dropped_frames)) state.stable_ticks = 0;
+
     // Emergency: high packet loss — immediate, no rate limit
-    if (feedback.packet_loss > 5.0) {
+    if (trusted && feedback.packet_loss > 5.0) {
       auto action = fallback_decision(state, feedback);
       if (action.new_bitrate_kbps > 0) {
         state.current_bitrate_kbps = action.new_bitrate_kbps;
@@ -754,9 +793,16 @@ namespace abr {
     }
 
     // Regular fallback: moderate loss, probe-up, etc.
-    if (can_fallback) {
+    if (can_fallback && (damage || trusted)) {
       state.last_fallback_time = now;
-      auto action = fallback_decision(state, feedback);
+      action_t action;
+      if (damage) {
+        action.new_bitrate_kbps = std::clamp(static_cast<int>(state.current_bitrate_kbps * 0.90),
+          state.config.min_bitrate_kbps, state.config.max_bitrate_kbps);
+        action.reason = "fallback: delivery_loss";
+      } else if (!feedback.packets || !feedback.dropped_frames || feedback.packet_loss >= 0.5) {
+        action = fallback_decision(state, feedback);
+      }
       if (action.new_bitrate_kbps > 0) {
         // When probing up with LLM target, don't exceed the target
         if (state.llm_target_bitrate_kbps > 0 && action.reason.find("probe_up") != std::string::npos) {
@@ -806,7 +852,7 @@ namespace abr {
 
   capabilities_t
   get_capabilities() {
-    return { true, 1 };
+    return { true, 2 };
   }
 
   void

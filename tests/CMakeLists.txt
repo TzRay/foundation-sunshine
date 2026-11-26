@@ -214,7 +214,7 @@ if (WIN32)
             ${CMAKE_SOURCE_DIR}/src/platform/windows/audio_devices.cpp
             ${CMAKE_SOURCE_DIR}/src/platform/windows/text_encoding.cpp)
     target_include_directories(audio_devices_dump PRIVATE "${CMAKE_SOURCE_DIR}")
-    target_link_libraries(audio_devices_dump PRIVATE nlohmann_json::nlohmann_json sunshine_project_options ole32 uuid oleaut32 setupapi cfgmgr32)
+    target_link_libraries(audio_devices_dump PRIVATE nlohmann_json::nlohmann_json sunshine_project_options ole32 uuid oleaut32 setupapi cfgmgr32 runtimeobject ksuser)
     set_target_properties(audio_devices_dump PROPERTIES CXX_STANDARD 23 LINK_SEARCH_START_STATIC 1)
 endif ()
 

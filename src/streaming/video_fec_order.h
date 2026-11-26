@@ -21,6 +21,27 @@ namespace video_fec {
     return !frame.skipped && before_last_data > early_parity;
   }
 
+  // Commit every block's range before either sender can submit its first batch.
+  // Keep the full counter for streamPacketIndex; only RTP truncates it to 16 bits.
+  template<class InterleavedSender, class BlockSender>
+  void send_frame(const frame_t &frame, bool mixed, std::uint32_t &next_sequence,
+                  InterleavedSender send_interleaved, BlockSender send_block) {
+    std::array<std::uint32_t, max_blocks> bases {};
+    auto end = next_sequence;
+    for (std::size_t g = 0; g < frame.count; ++g) {
+      bases[g] = end;
+      end += frame.blocks[g].data + frame.blocks[g].parity;
+    }
+    next_sequence = end;
+    if (mixed) {
+      send_interleaved(bases);
+    } else {
+      for (std::size_t g = 0; g < frame.count; ++g) {
+        send_block(g, bases[g]);
+      }
+    }
+  }
+
   // Each callback receives the canonical block and shard index. The mask allows
   // receivers to use early parity once the sender has sent that block's originals.
   template<class Emit>

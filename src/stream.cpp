@@ -1373,17 +1373,16 @@ namespace stream {
     };
 
     static fec_t
-    prepare(const std::string_view &payload, size_t blocksize, size_t fecpercentage, size_t minparityshards, size_t prefixsize) {
+    prepare(const std::string_view &payload, size_t blocksize, const video_fec::block_t &layout, size_t prefixsize) {
       auto payload_size = payload.size();
 
       auto pad = payload_size % blocksize != 0;
 
       auto aligned_data_shards = payload_size / blocksize;
       auto data_shards = aligned_data_shards + (pad ? 1 : 0);
-      const auto layout = video_fec::plan_block(data_shards, fecpercentage, minparityshards);
-      if (!layout) throw std::invalid_argument("Unrepresentable RS block");
-      const auto parity_shards = layout->parity;
-      fecpercentage = layout->percentage;
+      if (data_shards != layout.data) throw std::logic_error("Payload size differs from reserved video FEC block");
+      const auto parity_shards = layout.parity;
+      const auto fecpercentage = layout.percentage;
 
       auto nr_shards = data_shards + parity_shards;
 
@@ -3817,7 +3816,6 @@ namespace stream {
           seen_queue_dropped = dropped;
         }
       }
-      auto lowseq = session->video.lowseq;
       auto endpoint_refresh = session->video.endpoint_refresh.load(std::memory_order_acquire);
       if (endpoint_refresh) {
         auto port = endpoint_refresh->port();
@@ -4049,7 +4047,7 @@ namespace stream {
               inspect->packet.flags |= FLAG_EOF;
             }
           }
-          return fec::prepare(current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, prefix);
+          return fec::prepare(current_payload, blocksize, layout->blocks[blockIndex], prefix);
         };
         const auto stamp_shard = [&](video_packet_raw_t *inspect, char *prefix_bytes, const fec::fec_t &shards,
                                      size_t blockIndex, uint32_t base, size_t x, uint8_t finished) {
@@ -4139,16 +4137,13 @@ namespace stream {
           ratecontrol_frame_packets_sent += current_batch_size;
         };
 
-        if (mixed) {
+        video_fec::send_frame(*layout, mixed, session->video.lowseq, [&](const auto &bases) {
           // The worker reads immutable RS input. Stamp and encrypt only the wire
           // copy so neither the RTP header nor ciphertext can race parity generation.
           std::vector<fec::fec_t> groups;
           groups.reserve(fec_blocks_needed);
-          std::array<uint32_t, video_fec::max_blocks> bases {};
           for (size_t g = 0; g < fec_blocks_needed; ++g) {
-            bases[g] = lowseq;
-            groups.push_back(prepare_block(g, lowseq, 0));
-            lowseq += groups.back().size();
+            groups.push_back(prepare_block(g, bases[g], 0));
           }
           if (!interleave_worker) interleave_worker.emplace(1);
           std::packaged_task<void()> parity_job([&]() {
@@ -4183,35 +4178,30 @@ namespace stream {
           });
           if (batch.block_count) send_batch(batch);
           video_pacer.end_frame(pacing, ratecontrol_frame_packets_sent, blocksize, std::chrono::steady_clock::now());
-        }
-        else {
-          for (size_t g = 0; g < fec_blocks_needed; ++g) {
-            frame_fec_latency_logger.first_point_now();
-            auto shards = prepare_block(g, lowseq, prefixsize);
-            fec::calculate_parity(shards);
-            frame_fec_latency_logger.second_point_now_and_log();
+        }, [&](size_t g, uint32_t base) {
+          frame_fec_latency_logger.first_point_now();
+          auto shards = prepare_block(g, base, prefixsize);
+          fec::calculate_parity(shards);
+          frame_fec_latency_logger.second_point_now_and_log();
 
-            platf::batched_send_info_t batch {shards.headers.begin(), prefixsize, shards.payload_buffers, shards.blocksize, 0, 0,
-              (uintptr_t) sock.native_handle(), peer_address, peer_port, source_address};
-            for (size_t x = 0; x < shards.size(); ++x) {
-              stamp_shard(reinterpret_cast<video_packet_raw_t *>(shards.data(x)), shards.prefix(x), shards, g, lowseq, x, 0);
-              if (++batch.block_count == send_batch_size || x + 1 == shards.size()) {
-                send_batch(batch);
-                batch.block_offset += batch.block_count;
-                batch.block_count = 0;
-              }
+          platf::batched_send_info_t batch {shards.headers.begin(), prefixsize, shards.payload_buffers, shards.blocksize, 0, 0,
+            (uintptr_t) sock.native_handle(), peer_address, peer_port, source_address};
+          for (size_t x = 0; x < shards.size(); ++x) {
+            stamp_shard(reinterpret_cast<video_packet_raw_t *>(shards.data(x)), shards.prefix(x), shards, g, base, x, 0);
+            if (++batch.block_count == send_batch_size || x + 1 == shards.size()) {
+              send_batch(batch);
+              batch.block_offset += batch.block_count;
+              batch.block_count = 0;
             }
-            video_pacer.end_frame(pacing, ratecontrol_frame_packets_sent, blocksize, std::chrono::steady_clock::now());
-            BOOST_LOG(verbose) << "Sent Frame seq ["sv << packet->frame_index() << "] pts ["sv << timestamp
-                               << "] shards ["sv << shards.size() << "/"sv << shards.percentage << "%]"sv
-                               << (frame_is_dupe ? " Dupe" : "")
-                               << (packet->is_idr() ? " Key" : "")
-                               << (packet->after_ref_frame_invalidation ? " RFI" : "");
-            lowseq += shards.size();
           }
-        }
+          video_pacer.end_frame(pacing, ratecontrol_frame_packets_sent, blocksize, std::chrono::steady_clock::now());
+          BOOST_LOG(verbose) << "Sent Frame seq ["sv << packet->frame_index() << "] pts ["sv << timestamp
+                             << "] shards ["sv << shards.size() << "/"sv << shards.percentage << "%]"sv
+                             << (frame_is_dupe ? " Dupe" : "")
+                             << (packet->is_idr() ? " Key" : "")
+                             << (packet->after_ref_frame_invalidation ? " RFI" : "");
+        });
 
-        session->video.lowseq = lowseq;
         frame_network_latency_logger.second_point_now_and_log();
         transport_sample.frame_send_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - network_start).count();
 

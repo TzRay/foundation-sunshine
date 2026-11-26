@@ -23,6 +23,8 @@ namespace mat_capture_log {
     const char *stage, *reason;
     uint64_t cycles, elapsed, depth, oldest_us;
     char detail[192] {};
+    unsigned long publisher = 0, reader = 0, win32 = 0;
+    uint64_t epoch = 0;
   };
   struct Priority { bool pipe; int priority; unsigned long error; bool mmcss; unsigned long mmcss_error; };
   struct Queue { uint64_t waits, wait_ms, slow, peak; };
@@ -42,8 +44,8 @@ namespace mat_capture_log {
   inline void write(const Restart &r) { printf("LEASE_RESTART publisher=%lu encoder=0x%llx previousCycles=%llu routeRetained=1\n", r.pid, r.encoder, r.cycles); }
   inline void write(const End &r) { printf("LEASE_END_ACK cycles=%llu sha256=%s\n", r.cycles, r.sha); }
   inline void write(const Closed &r) {
-    printf("LEASE_CLOSED %s stage=%s cycles=%llu elapsedMs=%llu reason=%s queue=%llu oldestAgeUs=%llu\n",
-      r.detail, r.stage, r.cycles, r.elapsed, r.reason, r.depth, r.oldest_us);
+    printf("LEASE_CLOSED %s stage=%s cycles=%llu elapsedMs=%llu reason=%s queue=%llu oldestAgeUs=%llu publisher=%lu reader=%lu sourceEpoch=%llu win32=%lu\n",
+      r.detail, r.stage, r.cycles, r.elapsed, r.reason, r.depth, r.oldest_us, r.publisher, r.reader, r.epoch, r.win32);
   }
   inline void write(const Queue &r) { printf("LEASE_QUEUE_STATS waits=%llu maxWaitMs=%llu waitsOver10Ms=%llu peakQueue=%llu\n", r.waits, r.wait_ms, r.slow, r.peak); }
 

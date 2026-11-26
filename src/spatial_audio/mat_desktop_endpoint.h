@@ -116,8 +116,9 @@ namespace spatial_audio {
       Lock lock(mutex_);
       return record_->failed ? std::string(record_->error) : std::string {};
     }
-    std::string active() const {
+    std::string active(ULONG *generation = nullptr) const {
       Lock lock(mutex_);
+      if (generation) *generation = record_->generation;
       if (!record_->generation || record_->generation != record_->ready || record_->failed) return {};
       std::string endpoint;
       for (const auto *c = record_->requested; *c; ++c) endpoint.push_back(static_cast<char>(*c));

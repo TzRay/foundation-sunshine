@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace spatial_audio {
@@ -17,12 +18,16 @@ namespace spatial_audio {
     struct Timing {
       uint64_t samples = 0, max_us = 0, over_10ms = 0, over_60ms = 0, updated_ms = 0;
     };
+    struct PipePosition {
+      uint64_t source_epoch, completed_cycles;
+    };
     struct Snapshot {
       unsigned leases = 0, running = 0;
       bool observed = false;
       std::string last_error;
       std::string recent_error, recent_error_stage;
       std::string first_error, first_error_stage, source, endpoint;
+      std::optional<PipePosition> first_error_pipe;
       uint64_t first_error_time_ms = 0, error_count = 0;
       uint32_t publisher_pid = 0, engine_pid = 0;
       uint64_t publisher_created = 0, engine_created = 0;
@@ -48,6 +53,7 @@ namespace spatial_audio {
         ++value_.lease_generation;
         value_.first_error.clear();
         value_.first_error_stage.clear();
+        value_.first_error_pipe.reset();
         value_.first_error_time_ms = value_.error_count = 0;
         value_.source.clear();
         value_.endpoint.clear();
@@ -78,7 +84,7 @@ namespace spatial_audio {
       if (running) --value_.running;
     }
     void
-    failed(const std::string &error, const std::string &stage = "unknown") {
+    failed(const std::string &error, const std::string &stage = "unknown", std::optional<PipePosition> pipe = {}) {
       std::lock_guard lock(mutex_);
       value_.observed = true;
       value_.last_error = error;
@@ -88,6 +94,7 @@ namespace spatial_audio {
       if (value_.first_error.empty()) {
         value_.first_error = error;
         value_.first_error_stage = stage;
+        value_.first_error_pipe = pipe;
         value_.first_error_time_ms = now_ms();
       }
     }

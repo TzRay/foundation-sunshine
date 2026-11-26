@@ -687,11 +687,17 @@ namespace confighttp::diagnostics {
         { "endpoint", snapshot.leases ? snapshot.endpoint : "" },
         { "endpoint_confirmed", snapshot.leases && !snapshot.endpoint.empty() },
         { "publisher_pid", snapshot.publisher_pid }, { "engine_pid", snapshot.engine_pid },
+        { "publisher_created", std::to_string(snapshot.publisher_created) },
+        { "engine_created", std::to_string(snapshot.engine_created) }, { "lease_generation", snapshot.lease_generation },
         { "first_error", snapshot.first_error }, { "first_error_stage", snapshot.first_error_stage },
         { "first_error_time_ms", snapshot.first_error_time_ms }, { "error_count", snapshot.error_count },
         { "negotiated_codec", snapshot.running ? "mat-live-v1" : "" },
         { "timings", json::object() },
       };
+      if (snapshot.first_error_pipe) {
+        output["first_error_source_epoch"] = std::to_string(snapshot.first_error_pipe->source_epoch);
+        output["first_error_completed_cycles"] = snapshot.first_error_pipe->completed_cycles;
+      }
       for (const auto &[stage, timing] : snapshot.timings) {
         output["timings"][stage] = {
           { "samples", timing.samples }, { "max_us", timing.max_us }, { "over_10ms", timing.over_10ms },
@@ -701,6 +707,8 @@ namespace confighttp::diagnostics {
 #ifdef _WIN32
       // A fresh supervisor heartbeat is independent of an RTSP lease. Reading
       // it must never reserve the single capture pipe or disturb a stream.
+      output["host_pid"] = GetCurrentProcessId();
+      output["host_created"] = std::to_string(native_mat_guard::created(GetCurrentProcess()));
       if (snapshot.leases || config::audio.mat_source == "bed" || config::audio.mat_source == "native") {
         PWSTR directory = nullptr;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &directory))) {
@@ -744,6 +752,8 @@ namespace confighttp::diagnostics {
               if (snapshot.running) output["active_input"] = source;
               output["publisher_pid"] = manager.at("publisher_pid");
               output["engine_pid"] = manager.at("engine_pid");
+              output["publisher_created"] = std::to_string(manager.at("publisher_created").get<uint64_t>());
+              output["engine_created"] = std::to_string(manager.at("engine_created").get<uint64_t>());
               // The publisher can remain ready after a failed stream. Keep
               // that readiness separate from the first host delivery failure.
               if (snapshot.last_error.empty()) output["last_error"] = manager.at("last_error");
@@ -761,7 +771,10 @@ namespace confighttp::diagnostics {
       }
       const bool object_publisher = snapshot.leases &&
           spatial_audio::mat_capture_process.owns_publisher(snapshot.publisher_pid, snapshot.publisher_created);
-      const auto desktop_endpoint = object_publisher ? spatial_audio::mat_capture_process.desktop_endpoint() : std::string {};
+      const auto desktop = object_publisher ? spatial_audio::mat_capture_process.desktop_selection() : nullptr;
+      ULONG selection_generation = 0;
+      const auto desktop_endpoint = desktop ? desktop->active(&selection_generation) : std::string {};
+      if (desktop) output["endpoint_generation"] = selection_generation;
       const bool desktop_switching = !desktop_endpoint.empty();
       const bool object_audio = snapshot.running && desktop_switching && spatial_audio::mat_capture_process.has_object_audio();
       if (config::audio.mat_source == "objects") output["object_endpoint_identity"] = false;

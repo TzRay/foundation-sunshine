@@ -203,6 +203,7 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
         return transfer.transfer(pipe, buffer, size, write, timeout, [&] { return interrupted || cancelled(); });
       };
       uint64_t sequence = 0, lease_started = 0;
+      ULONG reader_pid = 0;
       const char *stage = "pipe_open";
       uint64_t write_samples = 0, write_max_us = 0, write_over_10ms = 0, write_over_60ms = 0;
       uint64_t queue_wait_max_us = 0, source_age_max_us = 0, reported = GetTickCount64();
@@ -244,6 +245,7 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
           connected = GetOverlappedResult(pipe, &o, &n, TRUE);
         }
         CloseHandle(o.hEvent);
+        if (connected) GetNamedPipeClientProcessId(pipe, &reader_pid);
         const auto unavailable = [&] {std::lock_guard lock(shared.mutex);return shared.failed||shared.ended; };
         char command[8];
         require(connected && io(command, 8, false, 2000, unavailable), "Live source lease open");
@@ -386,6 +388,10 @@ Serve(Shared &shared, const std::wstring &name, mat_capture::Descriptor descript
       }
       catch (const std::exception &e) {
         mat_capture_log::Closed event { stage, "none", sequence, lease_started ? GetTickCount64() - lease_started : 0, 0, 0 };
+        event.publisher = GetCurrentProcessId();
+        event.reader = reader_pid;
+        event.epoch = descriptor.epoch;
+        event.win32 = transfer.error();
         std::string_view(e.what()).copy(event.detail, sizeof(event.detail) - 1);
         {
           std::lock_guard lock(shared.mutex);

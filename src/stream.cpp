@@ -215,7 +215,12 @@ namespace stream {
     struct mat_auth_t { uint64_t session, epoch; };
     struct mat_socket_error_t { char detail[160] {}; };
     struct mat_priority_t { bool sender, active; unsigned long error; };
-    using mat_log_event = std::variant<mat_window_t, mat_fault_t, mat_auth_t, mat_socket_error_t, mat_priority_t>;
+    using mat_log_event = std::variant<mat_window_t, mat_fault_t, mat_auth_t, mat_socket_error_t, spatial_audio::MatPipeTiming, mat_priority_t>;
+    void write_mat_event(const spatial_audio::MatPipeTiming &v) {
+      BOOST_LOG(info) << "MAT_PIPE_TIMING publisher=" << v.publisher << " sourceEpoch=" << v.epoch << " cycles=" << v.cycles
+                      << " samples=" << v.samples << " readMaxUs=" << v.max_us << " readOver10Ms=" << v.over_10ms
+                      << " readOver60Ms=" << v.over_60ms << " sourceAgeMaxUs=" << v.age_us << " final=" << unsigned(v.final);
+    }
     void write_mat_event(const mat_window_t &v) {
       BOOST_LOG(info) << "MAT delivery session=" << v.session << " cycles=" << v.cycles
                       << " sourceReadMaxUs=" << v.read << " pacingLateMaxUs=" << v.late << " groupMaxUs=" << v.group
@@ -773,7 +778,7 @@ namespace stream {
       audio_fec_packet_t fec_packet;
       spatial_transport::MatSendProgress mat_progress;
       spatial_transport::MatSendBuffers<audio::buffer_t> mat_buffers;
-      std::unique_ptr<mat_log_t> mat_log;
+      std::shared_ptr<mat_log_t> mat_log;
       spatial_transport::MatSendTrace mat_sender;
       spatial_transport::MatAudioRecovery recovery;
       std::atomic<uint64_t> mat_dequeued { 0 };
@@ -4908,7 +4913,7 @@ namespace stream {
       // MAT bypasses audio::capture(), which normally raises the capture
       // thread priority. Its pipe reads and 20 ms pacing have the same deadline.
       const std::chrono::milliseconds mat_send_timeout { config::audio.mat_send_timeout_ms };
-      session->audio.mat_log = std::make_unique<mat_log_t>();
+      session->audio.mat_log = std::make_shared<mat_log_t>();
       session->audio.mat_buffers.prepare(MAT_LIVE_PACKET);
       platf::adjust_thread_priority(platf::thread_priority_e::critical);
 #ifdef _WIN32
@@ -4953,6 +4958,13 @@ namespace stream {
       try {
         spatial_audio::require(bool(session->config.audio.mat_live), "Missing native MAT source lease");
         session->config.audio.mat_live->report = report;
+#ifdef _WIN32
+        if (auto *pipe = dynamic_cast<spatial_audio::NativeMatPipeSource *>(session->config.audio.mat_live->source.get())) {
+          pipe->report_timing = [log = std::weak_ptr(session->audio.mat_log)](const spatial_audio::MatPipeTiming &v) {
+            if (auto writer = log.lock()) writer->post(v);
+          };
+        }
+#endif
         // A recovery request stops between complete source records. Cancelling
         // an in-flight pipe read for recovery would lose its record boundary.
         session->config.audio.mat_live->source_cancelled = stopping;

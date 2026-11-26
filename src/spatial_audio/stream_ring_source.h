@@ -65,15 +65,7 @@ namespace spatial_audio {
           validate_carrier(partial_);
           last_cycle_qpc_ = first_qpc_;
           last_phase_ = first_phase_;
-          Frame f;
-          f.epoch = epoch_;
-          f.domain = domain_;
-          f.sequence = frame_;
-          f.sample_start = frame_ * 960;
-          f.bytes = partial_;
-          partial_.clear();
-          ++frame_;
-          out = std::move(f);
+          publish_frame(out, partial_, epoch_, domain_, frame_++);
           return Read::frame;
         }
       }

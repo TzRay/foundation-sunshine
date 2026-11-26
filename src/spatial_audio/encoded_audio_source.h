@@ -3,6 +3,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace spatial_audio {
@@ -43,6 +44,14 @@ namespace spatial_audio {
     Clock clock = Clock::carrier_48000;
     uint32_t rate = 48000;
   };
+  // Publish only a complete, checked cycle. The caller owns the delivered
+  // bytes while the reader fills the previous output buffer for its next read.
+  inline void publish_frame(Frame &out, std::vector<uint8_t> &complete, uint64_t epoch, uint64_t domain, uint64_t sequence) {
+    Frame next { .epoch = epoch, .domain = domain, .sequence = sequence, .sample_start = sequence * 960, .bytes = std::move(complete) };
+    complete = std::move(out.bytes);
+    complete.clear();
+    out = std::move(next);
+  }
   class EncodedAudioSource {
   public:
     virtual ~EncodedAudioSource() = default;

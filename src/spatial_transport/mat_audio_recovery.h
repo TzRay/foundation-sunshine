@@ -1,5 +1,6 @@
 #pragma once
 #include "../../third-party/moonlight-common-c/src/MatAudioRecovery.h"
+#include "../../third-party/moonlight-common-c/src/MatBackground.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -110,13 +111,17 @@ namespace spatial_transport {
   // v1 remains wire/behavior compatible. v2 is owned by the same audio thread;
   // control callbacks only validate a message and wake that owner.
   class MatAudioRecovery: public MatAudioRecoveryV1 {
-    enum class Phase { running, preparing, starting, confirming, playing, failed, blocked };
+    enum class Phase { running, preparing, starting, confirming, playing, failed, blocked, pausing, paused, restarting };
     unsigned version_ = 1, attempts_ = 0;
     std::mutex mutex_;
     std::condition_variable changed_;
     Phase phase_ = Phase::running;
     uint64_t installed_epoch_ = 0, issued_epoch_ = 0;
     uint32_t issued_ssrc_ = 0, installed_generation_ = 0;
+    uint64_t session_epoch_ = 0;
+    MAT_BACKGROUND background_ {};
+    bool background_reply_ = false;
+    std::atomic<uint32_t> background_serial_ {0};
     MAT_AUDIO_RECOVERY active_ {};
     std::deque<MAT_AUDIO_RECOVERY> outbound_;
     using Clock = std::chrono::steady_clock;
@@ -136,7 +141,7 @@ namespace spatial_transport {
       }
       return false;
     }
-    std::chrono::steady_clock::time_point deadline_ {};
+    std::chrono::steady_clock::time_point deadline_ {}, background_drain_deadline_ {};
 
     void fail_locked(uint32_t reason) {
       if (phase_ == Phase::blocked) return;
@@ -157,13 +162,80 @@ namespace spatial_transport {
     void initialize(uint64_t epoch, unsigned version = 1, uint32_t ssrc = 0) {
       version_ = version;
       if (version != 2) return MatAudioRecoveryV1::initialize(epoch);
-      installed_epoch_ = issued_epoch_ = epoch;
+      session_epoch_ = installed_epoch_ = issued_epoch_ = epoch;
       issued_ssrc_ = ssrc;
+    }
+    uint32_t background_serial() const { return background_serial_.load(); }
+    bool background_transition() {
+      std::lock_guard lock(mutex_);
+      return phase_ == Phase::pausing || phase_ == Phase::paused || phase_ == Phase::restarting;
+    }
+    bool receive_background(const MAT_BACKGROUND &m) {
+      std::lock_guard lock(mutex_);
+      if (version_ != 2 || m.sessionEpoch != session_epoch_ || !m.serial ||
+          (m.verb != MAT_BG_SUSPEND && m.verb != MAT_BG_RESUME) || m.generation > active_.generation) return false;
+      if (m.serial == background_.serial) {
+        bool pause = m.verb == MAT_BG_SUSPEND;
+        if (background_.verb == MAT_BG_BLOCKED) { background_reply_ = true; return true; }
+        if (pause != (background_.verb == MAT_BG_SUSPENDED)) return false;
+        if (!pause || phase_ == Phase::paused) background_reply_ = true;
+        if (!pause && phase_ == Phase::preparing) enqueue(active_);
+        return true;
+      }
+      if (background_.serial && (int32_t)(m.serial - background_.serial) <= 0) return false;
+      background_ = m;
+      background_.generation = active_.generation; // immutable fence for this transition
+      if (phase_ == Phase::blocked) {
+        background_.verb = MAT_BG_BLOCKED;
+        background_reply_ = true;
+        background_serial_.store(m.serial);
+        return true;
+      }
+      background_.verb = m.verb == MAT_BG_SUSPEND ? MAT_BG_SUSPENDED : MAT_BG_RESUMING;
+      background_reply_ = m.verb == MAT_BG_RESUME;
+      phase_ = m.verb == MAT_BG_SUSPEND ? Phase::pausing : Phase::restarting;
+      if (phase_ == Phase::pausing) background_drain_deadline_ = Clock::now() + std::chrono::milliseconds(MAT_RECOVERY_TIMEOUT_MS);
+      outbound_.clear();
+      suspended.store(true);
+      requested.store(true);
+      background_serial_.store(m.serial);
+      changed_.notify_all();
+      return true;
+    }
+    std::optional<MAT_BACKGROUND> take_background_reply() {
+      std::lock_guard lock(mutex_);
+      if (!background_reply_) return {};
+      background_reply_ = false;
+      return background_;
+    }
+    // Only the producer can confirm that every submitted copy has been retired.
+    template<class Drain, class Cancel>
+    bool wait_background(Drain drain, Cancel stopping) {
+      std::unique_lock lock(mutex_);
+      if (phase_ == Phase::pausing) {
+        auto serial = background_.serial;
+        lock.unlock();
+        bool drained = drain();
+        lock.lock();
+        if (serial == background_.serial && phase_ == Phase::pausing && drained) {
+          phase_ = Phase::paused;
+          background_reply_ = true;
+        } else if (serial == background_.serial && phase_ == Phase::pausing &&
+                   !stopping() && Clock::now() >= background_drain_deadline_) {
+          phase_ = Phase::blocked;
+          background_.verb = MAT_BG_BLOCKED;
+          background_reply_ = true;
+        }
+      }
+      while (!stopping() && phase_ == Phase::paused)
+        changed_.wait_for(lock, std::chrono::milliseconds(20));
+      return !stopping() && phase_ != Phase::pausing && phase_ != Phase::blocked;
     }
     bool receive(const MAT_AUDIO_RECOVERY &m, Clock::time_point now = Clock::now()) {
       if (MatRecoveryVersion(&m) != version_) return false;
       if (version_ != 2) return MatAudioRecoveryV1::receive(m);
       std::lock_guard lock(mutex_);
+      if (background_.serial && m.generation <= background_.generation) return false;
       if (m.verb == MAT_RECOVERY_REQUEST) {
         // Reports identify installed media, not the last healthy media. A
         // report during preparation is merged into that existing attempt.
@@ -204,7 +276,8 @@ namespace spatial_transport {
     bool begin(MAT_AUDIO_RECOVERY &profile, Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(MAT_RECOVERY_TIMEOUT_MS)) {
       if (version_ != 2) return MatAudioRecoveryV1::begin(profile);
       std::lock_guard lock(mutex_);
-      if (phase_ == Phase::blocked || phase_ == Phase::preparing || phase_ == Phase::starting ||
+      if (phase_ == Phase::blocked || phase_ == Phase::pausing || phase_ == Phase::paused ||
+          phase_ == Phase::preparing || phase_ == Phase::starting ||
           active_.generation == UINT32_MAX || issued_epoch_ == INT64_MAX || issued_ssrc_ == UINT32_MAX) return false;
       profile.version = 2;
       profile.generation = active_.generation + 1;
@@ -217,8 +290,8 @@ namespace spatial_transport {
       active_ = profile;
       active_.verb = MAT_RECOVERY_PREPARE;
       enqueue(active_);
+      if (phase_ != Phase::restarting && attempts_ < 5) ++attempts_;
       phase_ = Phase::preparing;
-      if (attempts_ < 5) ++attempts_;
       deadline_ = deadline;
       requested.store(true);
       suspended.store(true);
@@ -247,6 +320,7 @@ namespace spatial_transport {
       installed_epoch_ = active_.newEpoch;
       installed_generation_ = active_.generation;
       phase_ = Phase::confirming;
+      suspended.store(false);
       requested.store(false);
       return true;
     }
@@ -260,6 +334,11 @@ namespace spatial_transport {
       std::lock_guard lock(mutex_);
       fail_locked(reason);
     }
+    void fail_if_current(uint32_t reason, uint32_t serial) {
+      if (version_ != 2) return MatAudioRecoveryV1::fail(reason);
+      std::lock_guard lock(mutex_);
+      if (background_.serial == serial && phase_ != Phase::paused && phase_ != Phase::pausing) fail_locked(reason);
+    }
     bool blocked() {
       std::lock_guard lock(mutex_);
       return version_ == 2 && phase_ == Phase::blocked;
@@ -268,7 +347,8 @@ namespace spatial_transport {
     bool wait_retry(Cancel cancelled) {
       std::unique_lock lock(mutex_);
       auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(MatRecoveryCooldownMs(attempts_));
-      while (!cancelled() && (phase_ == Phase::blocked || std::chrono::steady_clock::now() < until))
+      while (!cancelled() && phase_ != Phase::pausing && phase_ != Phase::paused && phase_ != Phase::restarting &&
+             (phase_ == Phase::blocked || std::chrono::steady_clock::now() < until))
         changed_.wait_for(lock, std::chrono::milliseconds(10));
       return !cancelled() && phase_ != Phase::blocked;
     }

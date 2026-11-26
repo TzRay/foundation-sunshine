@@ -180,6 +180,61 @@ RecoveryContracts() {
   Check(!recovery.start());
 }
 static void
+BackgroundContracts() {
+  spatial_transport::MatAudioRecovery recovery;
+  recovery.initialize(123, 2, 99);
+  MAT_AUDIO_RECOVERY p {};
+  p.version = 2;
+  p.domain = 7;
+  p.serverPort = 48000;
+  p.token[0] = 9;
+  Check(recovery.begin(p));
+  MAT_BACKGROUND request { MAT_BG_SUSPEND, 1, 0, 123 };
+  uint8_t wire[MAT_BACKGROUND_BYTES];
+  MAT_BACKGROUND decoded {};
+  MatBackgroundEncode(wire, &request);
+  Check(MatBackgroundDecode(wire, sizeof(wire), &decoded) && recovery.receive_background(decoded));
+  Check(recovery.suspended.load() && !recovery.take_outbound() && !recovery.take_background_reply());
+  Check(!recovery.wait_background([] { return false; }, [] { return false; }));
+  Check(!recovery.take_background_reply());
+  // The producer confirms the drain; no timeout or READY replaces that barrier.
+  Check(!recovery.wait_background([] { return true; }, [] { return true; }));
+  auto ack = recovery.take_background_reply();
+  Check(ack && ack->verb == MAT_BG_SUSPENDED && ack->generation == p.generation);
+  recovery.poll(std::chrono::steady_clock::now() + std::chrono::hours(24));
+  Check(!recovery.take_outbound() && recovery.receive_background(request));
+  Check(recovery.take_background_reply()->serial == 1);
+  auto wrong = request; wrong.sessionEpoch++;
+  Check(!recovery.receive_background(wrong));
+  auto resume = request; resume.serial++; resume.verb = MAT_BG_RESUME;
+  Check(recovery.receive_background(resume) && !recovery.receive_background(request));
+  Check(recovery.take_background_reply()->verb == MAT_BG_RESUMING);
+  auto next = p; next.clientPort = 0;
+  Check(recovery.begin(next) && next.generation == p.generation + 1);
+  Check(recovery.take_outbound()->verb == MAT_RECOVERY_PREPARE);
+  Check(recovery.receive_background(resume)); // lost RESUMING or PREPARE
+  Check(recovery.take_background_reply()->generation == p.generation);
+  Check(recovery.take_outbound()->generation == next.generation);
+  auto old = p; old.verb = MAT_RECOVERY_FAIL; old.reason = MAT_RECOVERY_RETRYABLE;
+  Check(!recovery.receive(old));
+  next.verb = MAT_RECOVERY_READY; next.clientPort = 50002;
+  Check(recovery.receive(next) && recovery.start() && recovery.resumed());
+  Check(!recovery.suspended.load() && recovery.take_outbound()->verb == MAT_RECOVERY_START);
+  next.verb = MAT_RECOVERY_STABLE; Check(!recovery.receive(next));
+  next.verb = MAT_RECOVERY_PLAYING; Check(recovery.receive(next));
+  next.verb = MAT_RECOVERY_STABLE; Check(recovery.receive(next));
+  // Resume outruns the drain of the next SUSPEND. Its old ACK cannot be issued.
+  request.serial = 3; resume.serial = 4;
+  Check(recovery.receive_background(request));
+  Check(recovery.wait_background([&] { return recovery.receive_background(resume); }, [] { return false; }));
+  Check(recovery.take_background_reply()->verb == MAT_BG_RESUMING);
+  recovery.fail(MAT_RECOVERY_BLOCKED);
+  request.serial = 5;
+  Check(recovery.receive_background(request));
+  Check(recovery.take_background_reply()->verb == MAT_BG_BLOCKED);
+}
+
+static void
 RecoveryV2Contracts() {
   using namespace std::chrono_literals;
   spatial_transport::MatAudioRecovery recovery;
@@ -731,6 +786,7 @@ main() {
     RecoveryCreditFailure();
     RecoveryContracts();
   RecoveryV2Contracts();
+  BackgroundContracts();
     HostContracts();
     uint8_t key[16] = {};
     LI_MAT_PLAYBACK_CALLBACKS cb {};

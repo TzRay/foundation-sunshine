@@ -2130,6 +2130,14 @@ namespace stream {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
     });
 
+    server->map(MAT_BACKGROUND_PTYPE, [](session_t *session, const std::string_view &payload) {
+      MAT_BACKGROUND m {};
+      if (session->config.audio.mat_background_pause && session->config.controlProtocolType == 13 &&
+          MatBackgroundDecode(reinterpret_cast<const uint8_t *>(payload.data()), payload.size(), &m) &&
+          session->audio.recovery.receive_background(m))
+        session->audio.mat_progress.wake();
+    });
+
     server->map(MAT_RECOVERY_PACKET_TYPE, [](session_t *session, const std::string_view &payload) {
       if (!session->config.audio.mat_live_recovery || session->config.controlProtocolType != 13) return;
       MAT_AUDIO_RECOVERY message {};
@@ -2672,6 +2680,13 @@ namespace stream {
           }
           else {
             if (session->config.audio.mat_live_recovery) {
+              if (auto reply = session->audio.recovery.take_background_reply()) {
+                uint8_t wire[MAT_BACKGROUND_BYTES];
+                MatBackgroundEncode(wire, &*reply);
+                if (send_control_payload(session, MAT_BACKGROUND_PTYPE,
+                    std::string_view(reinterpret_cast<const char *>(wire), sizeof(wire)), "MAT background state") < 0)
+                  session::stop(*session, session::stop_reason_e::audio_ended);
+              }
               while (auto recovery = session->audio.recovery.take_outbound()) {
                 uint8_t wire[MAT_RECOVERY_V2_BYTES];
                 MatRecoveryEncode(wire, &*recovery);
@@ -4618,7 +4633,7 @@ namespace stream {
   }
 
   int
-  recv_ping(session_t *session, decltype(broadcast_shared)::ptr_t ref, socket_e type, std::string_view expected_payload, udp::endpoint &peer, std::chrono::milliseconds timeout) {
+  recv_ping(session_t *session, decltype(broadcast_shared)::ptr_t ref, socket_e type, std::string_view expected_payload, udp::endpoint &peer, std::chrono::milliseconds timeout, const std::function<bool()> &cancelled = {}) {
     auto messages = std::make_shared<message_queue_t::element_type>(30);
     av_session_id_t session_id = std::string { expected_payload };
     endpoint_refresh_ptr refresh;
@@ -4670,7 +4685,7 @@ namespace stream {
 
     auto shutdown = session->mail->event<bool>(mail::shutdown);
     auto global_shutdown = mail::man->event<bool>(mail::shutdown);
-    while (current_time - start_time < timeout && !shutdown->peek() && !global_shutdown->peek()) {
+    while (current_time - start_time < timeout && !shutdown->peek() && !global_shutdown->peek() && (!cancelled || !cancelled())) {
       auto delta_time = current_time - start_time;
 
       auto msg_opt = messages->pop(std::min(timeout - std::chrono::duration_cast<std::chrono::milliseconds>(delta_time), 20ms));
@@ -4772,13 +4787,15 @@ namespace stream {
 
   bool
   recover_mat_audio(session_t *session, decltype(broadcast_shared)::ptr_t ref,
-                    uint64_t &submitted, const std::function<bool()> &cancelled) {
+                    uint64_t &submitted, const std::function<bool()> &stopping) {
+    auto serial = session->audio.recovery.background_serial();
+    const auto cancelled = [&] { return stopping() || session->audio.recovery.background_serial() != serial; };
     if (!session->config.audio.mat_live_recovery || cancelled()) return false;
 #if defined(_WIN32)
     auto &old = session->config.audio.mat_live;
     auto *pipe = dynamic_cast<spatial_audio::NativeMatPipeSource *>(old->source.get());
     if (!pipe || !pipe->supports_restart()) {
-      session->audio.recovery.fail(MAT_RECOVERY_BLOCKED);
+      session->audio.recovery.fail_if_current(MAT_RECOVERY_BLOCKED, serial);
       return false;
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(MAT_RECOVERY_TIMEOUT_MS);
@@ -4791,17 +4808,17 @@ namespace stream {
     prepare.reason = 1;
     do {
       if (RAND_bytes(reinterpret_cast<uint8_t *>(&prepare.newEpoch), sizeof(prepare.newEpoch)) != 1) {
-        session->audio.recovery.fail(MAT_RECOVERY_BLOCKED); return false;
+        session->audio.recovery.fail_if_current(MAT_RECOVERY_BLOCKED, serial); return false;
       }
       prepare.newEpoch = (prepare.newEpoch & INT64_MAX) | 1;
     } while (prepare.newEpoch == prepare.previousEpoch);
     if (RAND_bytes(prepare.token, sizeof(prepare.token)) != 1) {
-      session->audio.recovery.fail(MAT_RECOVERY_BLOCKED); return false;
+      session->audio.recovery.fail_if_current(MAT_RECOVERY_BLOCKED, serial); return false;
     }
     // Keep the token binary (a leading zero is valid). Ensure it is not empty.
     prepare.token[15] |= 1;
     if (!session->audio.recovery.begin(prepare, deadline)) {
-      session->audio.recovery.fail(MAT_RECOVERY_BLOCKED);
+      if (!cancelled() && !session->audio.recovery.background_transition()) session->audio.recovery.fail_if_current(MAT_RECOVERY_BLOCKED, serial);
       return false;
     }
     session->audio.recovery.suspended.store(true);
@@ -4838,11 +4855,11 @@ namespace stream {
       session->audio.ping_payload = token;
       udp::endpoint peer(session->audio.peer.address(), 0);
       const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-      spatial_audio::require(remaining > 0ms && recv_ping(session, ref, socket_e::audio, token, peer, remaining) == 0,
+      spatial_audio::require(remaining > 0ms && recv_ping(session, ref, socket_e::audio, token, peer, remaining, cancelled) == 0,
         "MAT recovery new UDP identity timeout");
       spatial_audio::require(peer != session->audio.peer, "MAT recovery reused the old UDP peer");
       spatial_audio::require(!cancelled(), "MAT recovery cancelled");
-      old = old->next_generation(prepare.newEpoch, prepare.ssrc, cancelled);
+      old = old->next_generation(prepare.newEpoch, prepare.ssrc, stopping);
       reset_mat_sender(session, submitted);
       session->audio.peer = peer;
       session->audio.qos.reset();
@@ -4850,13 +4867,13 @@ namespace stream {
       session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, peer.port(),
         platf::qos_data_type_e::audio, session->config.audioQosType != 0);
       spatial_audio::require(session->audio.recovery.resumed(), "MAT peer failed during recovery");
-      session->audio.recovery.suspended.store(false);
+      if (session->config.audio.mat_live_recovery == 1) session->audio.recovery.suspended.store(false);
       BOOST_LOG(info) << (session->config.audio.mat_live_recovery == 2 ? "MAT audio recovery started; awaiting playback session=" : "MAT audio recovery resumed session=") << session->launch_session_id
                       << " generation=" << prepare.generation << " peer=" << peer << " epoch=" << prepare.newEpoch;
       return true;
     }
     catch (const std::exception &e) {
-      session->audio.recovery.fail(failure_reason);
+      if (!cancelled()) session->audio.recovery.fail_if_current(failure_reason, serial);
       if (!cancelled()) {
         spatial_audio::mat_live_status.failed(e.what(), "audio_recovery");
         BOOST_LOG(error) << "MAT audio recovery failed: " << e.what();
@@ -5015,7 +5032,7 @@ namespace stream {
           BOOST_LOG(info) << "Live MAT session stopped normally";
           break;
         }
-        else {
+        else if (!session->audio.recovery.background_transition()) {
           const auto *live = session->config.audio.mat_live.get();
           if (!captured_fault) capture_fault(e.what(), 0);
           if (live) report(live->diagnostics);
@@ -5031,6 +5048,9 @@ namespace stream {
             // The audio owner stays alive during cooldown/blocked. Video and
             // control have their own lifetimes; global cancellation still wins.
             if (!session->audio.recovery.wait_retry(stopping)) break;
+            if (!session->audio.recovery.wait_background([&] {
+                  return session->audio.mat_progress.wait(submitted, std::chrono::steady_clock::now() + mat_send_timeout, stopping);
+                }, stopping)) continue;
           }
           recovered = recover_mat_audio(session, ref, submitted, stopping);
         } while (!recovered && !stopping() && session->config.audio.mat_live_recovery == 2);

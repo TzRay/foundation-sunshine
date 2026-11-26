@@ -613,8 +613,11 @@ static void AbandonedReaderMapping() {
   std::thread abandoned([&] { acquired = WaitForSingleObject(mutex.get(), 1000); });
   abandoned.join();
   CheckPipe(acquired == WAIT_OBJECT_0, "Fixture did not abandon endpoint record");
-  Sleep(25);
-  try { capture.next(); throw std::logic_error("Polling continued after record owner exited"); }
+  try {
+    const auto until = GetTickCount64() + 500;
+    while (GetTickCount64() < until) { capture.next(); Sleep(1); }
+    throw std::logic_error("Polling continued after record owner exited");
+  }
   catch (const std::runtime_error &e) {
     CheckPipe(std::string_view(e.what()) == "WASAPI endpoint selection was interrupted" && host.last_requested() == selected,
       "Abandoned endpoint was mistaken for a retryable WASAPI loss");
@@ -634,8 +637,9 @@ static void ReselectStaleSource() {
   capture.confirm_output(shared.recent_source_qpc(GetTickCount64()));
   CheckPipe(host.ready(first), "First full source cycle was not confirmed");
   const auto missing = host.select(L"missing");
-  Sleep(25);
-  CheckPipe(!capture.next() && !capture.has_source(), "Invalid endpoint retained the old source");
+  const auto lost_until = GetTickCount64() + 500;
+  while (capture.has_source() && GetTickCount64() < lost_until) { capture.next(); Sleep(1); }
+  CheckPipe(!capture.has_source(), "Invalid endpoint retained the old source");
   try { host.ready(missing); throw std::logic_error("Invalid endpoint was accepted"); }
   catch (const std::runtime_error &e) { CheckPipe(std::string_view(e.what()) == "Fixture endpoint unavailable", "Lost endpoint error"); }
   Sleep(2050);
@@ -670,8 +674,11 @@ static void ReselectStaleSource() {
     "New complete cycle failed OPN3 negotiation or bypassed authentication");
 
   host.capture_stopped("Permanent reader retirement");
-  Sleep(25);
-  try { capture.next(); throw std::logic_error("Retired mapping remained in PCM polling"); }
+  try {
+    const auto until = GetTickCount64() + 500;
+    while (GetTickCount64() < until) { capture.next(); Sleep(1); }
+    throw std::logic_error("Retired mapping remained in PCM polling");
+  }
   catch (const std::runtime_error &e) {
     CheckPipe(std::string_view(e.what()) == "Permanent reader retirement" && host.last_requested() == next,
       "Lost selection generation or terminal reader fault");

@@ -74,7 +74,6 @@ try {
     }
 
     $running = Get-MatServiceRunning $install
-    if (!$running -and (Get-MatHostIdentity $install)) { throw 'A standalone Sunshine host is still running' }
     $before = [IO.File]::ReadAllBytes($config)
     $settings = Get-MatInstallSettings $config $install $running $Source $AudioSink
     if ($Python) {
@@ -106,8 +105,7 @@ try {
     [IO.File]::WriteAllText($marker,$out)
     [IO.File]::Move($marker,$pending)
     try {
-        if ($running) { Stop-MatHost $install }
-        elseif ($fullHost) { Wait-MatHostExit $install }
+        Stop-MatHost $install
         if ($task) { Suspend-MatPcmTask }
         [IO.File]::WriteAllText((Join-Path $out 'switch.ready'),'ready')
         if (!$same) { Switch-MatRelease $install $stage (Join-Path $out 'previous') $approved $previous -RuntimeOnly:(!$HostPackage) }
@@ -117,11 +115,15 @@ try {
         if ($settings.Source -ne 'objects') {
             Install-MatPcmTask $install $config $out $running
         } elseif ($task) { Unregister-ScheduledTask -TaskName 'Sunshine MAT PCM' -TaskPath '\' -Confirm:$false }
-        $result = Confirm-MatInstallation $install $settings $running ([bool]($VerifyRunning -or $Python)) -FullHost:$fullHost -Release $approved
+        $liveCheck = $VerifyRunning -or $Python
+        $result = Confirm-MatInstallation $install $settings $running $liveCheck -FullHost:$fullHost -Release $approved
         if ($Python) {
             & "$PSScriptRoot/verify-managed-bed.ps1" -Config $config -Build $PSScriptRoot -Python $Python -Output (Join-Path $out 'verification') -Seconds $VerifySeconds -SourceTones:$SourceTones
         }
-        if (!$running -and (Get-MatServiceRunning $install)) { Stop-MatHost $install }
+        if (!$running -and ($liveCheck -or (Get-MatServiceRunning $install))) {
+            Stop-MatHost $install
+            if ($liveCheck -and $settings.Source -ne 'objects') { Suspend-MatPcmTask -KeepEnabled }
+        }
         $result | Add-Member -NotePropertyName approvedVersion -NotePropertyValue $approved.Version
         $result | Add-Member -NotePropertyName backup -NotePropertyValue $out
         $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8

@@ -8,7 +8,8 @@ function Get-MatComparedUnits($Release,[switch]$FullHost) {
     return $MatUnits | Where-Object { $_ -ne $MatWrapper }
 }
 function Assert-MatMaintenanceLocation([string]$Install,[string]$Directory) {
-    $entry = [IO.Path]::GetFullPath($Directory).TrimEnd('\')
+    $Install = Resolve-MatPath $Install
+    $entry = Resolve-MatPath $Directory
     foreach ($unit in $MatUnits) {
         $live = [IO.Path]::GetFullPath((Join-Path $Install $unit))
         if ($entry -eq $live -or $entry.StartsWith($live+'\',[StringComparison]::OrdinalIgnoreCase)) {

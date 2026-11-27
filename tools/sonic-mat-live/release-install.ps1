@@ -31,22 +31,20 @@ function Assert-MatSavedTask($Task,[string]$Install,$Release) {
     }
     throw 'Previous MAT task does not select an approved worker and configuration'
 }
-function Suspend-MatPcmTask {
+function Suspend-MatPcmTask([switch]$KeepEnabled) {
     $task = Get-MatPcmTask
     if (!$task) { return }
-    # Disable logon/restart triggers while files are changing. The manager drains
-    # the capture child through its normal stop event.
-    Disable-ScheduledTask -InputObject $task | Out-Null
+    # Disable triggers during replacement. After temporary verification the
+    # registered task must stay enabled for the next logon or demand.
+    if (!$KeepEnabled) { Disable-ScheduledTask -InputObject $task | Out-Null }
     $deadline = [DateTime]::UtcNow.AddSeconds(25)
     $image = @($task.Actions)[0].Execute.Trim('"')
     do {
         $manager = Get-CimInstance Win32_Process -Filter "Name='sunshine-plugin-mat-capture.exe'" |
             Where-Object { $_.ExecutablePath -eq $image -and $_.CommandLine -match '(?:^|\s)--supervise-bed\s' }
         if (!$manager -and (Get-MatPcmTask).State -ne 'Running') { break }
-        try {
-            $event = [Threading.EventWaitHandle]::OpenExisting('Local\SunshineMatLiveManagerStop')
-            try { [void]$event.Set() } finally { $event.Dispose() }
-        } catch [Threading.WaitHandleCannotBeOpenedException] {}
+        $event = Open-MatControlEvent 'Local\SunshineMatLiveManagerStop' 'Modify'
+        if ($event) { try { [void]$event.Set() } finally { $event.Dispose() } }
         if ([DateTime]::UtcNow -ge $deadline) { throw 'Could not drain the MAT manager in this Windows session' }
         Start-Sleep -Milliseconds 200
     } while ($true)
@@ -129,8 +127,7 @@ function Undo-MatInstallation([string]$Install,[string]$Transaction) {
     }
     Assert-MatRestoreSource $Install (Join-Path $Transaction 'previous') $previous -FullHost:$fullHost
     if ($journal.manageTask) { Assert-MatTaskSession (Get-MatPcmTask) }
-    if (Get-MatServiceRunning $Install) { Stop-MatHost $Install }
-    elseif ($fullHost) { Wait-MatHostExit $Install }
+    Stop-MatHost $Install
     if ($journal.manageTask) { Suspend-MatPcmTask }
     $replaced = if ($journal.runtimeFiles) { Read-MatRelease (Join-Path $Transaction 'approved.json') -Baseline }
     Restore-MatRelease $Install (Join-Path $Transaction 'previous') (Join-Path $Transaction 'withdrawn') $previous -FullHost:$fullHost -Replaced $replaced

@@ -29,6 +29,23 @@ function Assert-MatProtectedPath([string]$Path) {
     Assert-MatDeploymentEntry $full
 }
 
+# Publish the verified transaction's approved input. Never build an approval
+# by hashing the installed directory, which is also the subject of the check.
+function Publish-MatMaintenanceInventory([string]$Install,[string]$Manifest) {
+    Assert-MatProtectedPath $Manifest
+    $history = Join-Path $Install '.mat-releases'
+    Assert-MatProtectedPath $history
+    $current = Join-Path $history 'maintenance-current.json'
+    $temp = Join-Path $history ([guid]::NewGuid().ToString('N')+'.tmp')
+    [IO.File]::Copy($Manifest,$temp,$false)
+    try {
+        if ([IO.File]::Exists($current)) {
+            Assert-MatProtectedPath $current
+            [IO.File]::Replace($temp,$current,[System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($temp,$current) }
+    } finally { [IO.File]::Delete($temp) }
+}
+
 function Get-MatReleaseFiles([string]$Root,[string[]]$Units=$MatUnits) {
     foreach ($unit in $Units) {
         $path = Join-Path $Root $unit
@@ -140,10 +157,7 @@ function Test-MatGeneratedEntry([string]$Install,$File) {
         # Inno writes the ASCII word "complete" after finishing the Web unit.
         return $File.sha256 -eq 'eebbf6457e46a7f63acdf9b97390f790ba443d60cfa44b607da7e5c40aa1cc1d'
     }
-    $record = Get-MatRetainedRecord $Install $File
-    if (!$record -or !(Test-Path -LiteralPath $record -PathType Leaf)) { return $false }
-    Assert-MatProtectedPath $record
-    return [IO.File]::ReadAllText($record) -eq $File.path
+    return Test-MatRetainedLibrary $Install $File
 }
 function Save-MatRuntime([string]$Install,[string]$Backup,$Release) {
     foreach ($path in $Release.Files.Keys | Where-Object { $_ -like 'tools/mat-capture/*' }) {

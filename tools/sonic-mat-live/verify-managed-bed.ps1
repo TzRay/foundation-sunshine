@@ -8,17 +8,23 @@ param(
 )
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/mat-service.ps1"
+. "$PSScriptRoot/release-install.ps1"
 $Config = Resolve-MatPath $Config
 $Output = Resolve-MatPath $Output
 $Build = Resolve-MatPath $Build
 $Python = Resolve-MatPath $Python
 if(Test-Path -LiteralPath $Output){throw 'Fresh managed verification directory required'}
-$out=(New-Item -ItemType Directory -Path $Output).FullName
 $stateFile=Join-Path $env:ProgramData 'Sunshine/MAT/manager.json'
 $original=[IO.File]::ReadAllBytes($Config)
 $install = Split-Path (Split-Path $Config -Parent) -Parent
 $wasRunning = Get-MatServiceRunning $install
+$task = Get-MatPcmTask
+if (!$task -or $task.State -notin 'Ready','Running') { throw 'Managed bed verification requires an enabled, idle or running Sunshine MAT PCM task' }
+$taskWasRunning = $task.State -eq 'Running'
+Assert-MatTaskCaller $task
+Assert-MatTaskSession $task
 $savedSettings = Get-MatDiskSettings $Config
+$out=(New-Item -ItemType Directory -Path $Output).FullName
 function Apply-Settings {
  if (Get-MatServiceRunning $install) { Stop-MatHost $install }
  Start-MatHost
@@ -77,15 +83,31 @@ try {
   ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
 } finally {
  try {
-  if (Get-MatServiceRunning $install) { Stop-MatHost $install }
- } finally {
-  [IO.File]::WriteAllBytes($Config,$original)
-  if ($wasRunning) {
-   Start-MatHost
-   $restored = Wait-MatPublication $Config $install
-   if ($restored.Source -ne $savedSettings.Source -or $restored.Enabled -ne $savedSettings.Enabled -or $restored.Sink -cne $savedSettings.Sink) {
-    throw 'The restarted host did not apply the restored MAT settings'
+  try {
+   if (Get-MatServiceRunning $install) { Stop-MatHost $install }
+  } finally {
+   [IO.File]::WriteAllBytes($Config,$original)
+   if ($wasRunning) {
+    Start-MatHost
+    $restored = Wait-MatPublication $Config $install
+    if ($restored.Source -ne $savedSettings.Source -or $restored.Enabled -ne $savedSettings.Enabled -or $restored.Sink -cne $savedSettings.Sink) {
+     throw 'The restarted host did not apply the restored MAT settings'
+    }
    }
+  }
+ } finally {
+  $current = Get-MatPcmTask
+  if ($taskWasRunning -and $current.State -eq 'Ready') {
+   Start-MatTaskInCurrentSession
+   $wait = [Diagnostics.Stopwatch]::StartNew()
+   while ((Get-MatPcmTask).State -ne 'Running') {
+    if ($wait.Elapsed.TotalSeconds -ge 10) { throw 'The original running MAT task did not restart' }
+    Start-Sleep -Milliseconds 200
+   }
+  } elseif (!$taskWasRunning -and $current.State -eq 'Running') {
+   Suspend-MatPcmTask -KeepEnabled
+  } elseif (!$current -or $current.State -notin 'Ready','Running') {
+   throw 'Could not restore the original MAT task state'
   }
  }
 }

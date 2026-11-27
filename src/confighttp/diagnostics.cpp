@@ -772,13 +772,21 @@ namespace confighttp::diagnostics {
       const bool object_publisher = snapshot.leases &&
           spatial_audio::mat_capture_process.owns_publisher(snapshot.publisher_pid, snapshot.publisher_created);
       const auto desktop = object_publisher ? spatial_audio::mat_capture_process.desktop_selection() : nullptr;
-      ULONG selection_generation = 0;
-      const auto desktop_endpoint = desktop ? desktop->active(&selection_generation) : std::string {};
+      const auto observation = desktop ? desktop->observe() : spatial_audio::MatDesktopEndpoint::Observation {};
+      if (object_publisher || (snapshot.leases && output["source"] == "objects")) {
+        output["endpoint"] = observation.endpoint;
+        output["endpoint_confirmed"] = !observation.endpoint.empty();
+      }
+      if (!observation.error.empty()) {
+        output["source_state"] = "unobserved";
+        output["source_error"] = observation.error;
+      }
+      auto selection_generation = observation.generation;
       if (!selection_generation && (object_publisher || config::audio.mat_source == "objects"))
         selection_generation = spatial_audio::mat_capture_process.endpoint_generation();
       if (selection_generation || snapshot.endpoint_generation)
         output["endpoint_generation"] = selection_generation ? selection_generation : snapshot.endpoint_generation;
-      const bool desktop_switching = !desktop_endpoint.empty();
+      const bool desktop_switching = !observation.endpoint.empty();
       const bool object_audio = snapshot.running && desktop_switching && spatial_audio::mat_capture_process.has_object_audio();
       if (config::audio.mat_source == "objects") output["object_endpoint_identity"] = false;
       output["objects_observed"] = object_audio;
@@ -787,8 +795,6 @@ namespace confighttp::diagnostics {
         output["source"] = object_audio ? "objects" : "bed";
         if (snapshot.running) {
           output["active_input"] = output["source"];
-          output["endpoint"] = desktop_endpoint;
-          output["endpoint_confirmed"] = true;
           output["source_state"] = "streaming";
         }
       }

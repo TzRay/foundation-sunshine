@@ -444,23 +444,28 @@ namespace webhook {
     ));
   }
 
-  std::string WebhookFormat::generate_test_json_payload(bool is_chinese) const {
+  std::string WebhookFormat::generate_test_json_payload(std::string_view locale) const {
     const auto hostname = bounded_json_value(platf::get_host_name());
     const auto timestamp = get_current_timestamp();
-    const auto heading = is_chinese ? "Sunshine Webhook 测试" : "Sunshine Webhook Test";
-    const auto title = is_chinese ? "测试通知" : "Test Notification";
-    const auto event_title = is_chinese ? "Webhook 测试" : "Webhook Test";
-    const auto result_label = is_chinese ? "结果" : "Result";
-    const auto result = is_chinese ? "Webhook 接收地址已收到测试请求" : "Webhook endpoint reached";
-    const auto hostname_label = is_chinese ? "主机名" : "Hostname";
-    const auto event_type_label = is_chinese ? "事件类型" : "Event Type";
-    const auto sample_application_label = is_chinese ? "示例应用" : "Sample Application";
-    const auto sample_application = is_chinese ? "Sunshine 测试应用" : "Sunshine Test Application";
-    const auto sample_client_label = is_chinese ? "示例客户端" : "Sample Client";
-    const auto sample_client = is_chinese ? "Sunshine 测试客户端" : "Sunshine Test Client";
-    const auto sample_stream_label = is_chinese ? "示例串流" : "Sample Stream";
-    const auto sample_stream = is_chinese ? "1920x1080，60 FPS，音频已启用" : "1920x1080, 60 FPS, Audio Enabled";
-    const auto time_label = is_chinese ? "时间" : "Time";
+    const auto text = [locale](const char *english, const char *simplified, const char *traditional) {
+      if (locale == "zh") return simplified;
+      if (locale == "zh_TW") return traditional;
+      return english;
+    };
+    const auto heading = text("Sunshine Webhook Test", "Sunshine Webhook 测试", "Sunshine Webhook 測試");
+    const auto title = text("Test Notification", "测试通知", "測試通知");
+    const auto event_title = text("Webhook Test", "Webhook 测试", "Webhook 測試");
+    const auto result_label = text("Result", "结果", "結果");
+    const auto result = text("Webhook endpoint reached", "Webhook 接收地址已收到测试请求", "Webhook 接收地址已收到測試請求");
+    const auto hostname_label = text("Hostname", "主机名", "主機名");
+    const auto event_type_label = text("Event Type", "事件类型", "事件型別");
+    const auto sample_application_label = text("Sample Application", "示例应用", "示例應用");
+    const auto sample_application = text("Sunshine Test Application", "Sunshine 测试应用", "Sunshine 測試應用");
+    const auto sample_client_label = text("Sample Client", "示例客户端", "示例客戶端");
+    const auto sample_client = text("Sunshine Test Client", "Sunshine 测试客户端", "Sunshine 測試客戶端");
+    const auto sample_stream_label = text("Sample Stream", "示例串流", "示例串流");
+    const auto sample_stream = text("1920x1080, 60 FPS, Audio Enabled", "1920x1080，60 FPS，音频已启用", "1920x1080，60 FPS，音訊已啟用");
+    const auto time_label = text("Time", "时间", "時間");
     if (format_type_ == format_type_t::JSON) {
       return dump_utf8({
         {"event_id", -1},
@@ -475,7 +480,7 @@ namespace webhook {
           {"client_name", sample_client},
           {"resolution", "1920x1080"},
           {"fps", 60},
-          {"audio", is_chinese ? "已启用" : "Enabled"}
+          {"audio", text("Enabled", "已启用", "已啟用")}
         }}
       });
     }

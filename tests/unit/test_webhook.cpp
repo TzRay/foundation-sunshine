@@ -192,7 +192,7 @@ TEST_F(WebhookTest, SuspiciousClientWarningIsStructuredInJsonNotification) {
 }
 
 TEST_F(WebhookTest, EnglishTestPayloadUsesTheProductionEnvelope) {
-  const auto payload_text = webhook::g_webhook_format.generate_test_json_payload(false);
+  const auto payload_text = webhook::g_webhook_format.generate_test_json_payload("en");
   ASSERT_TRUE(nlohmann::json::accept(payload_text));
 
   const auto payload = nlohmann::json::parse(payload_text);
@@ -209,7 +209,7 @@ TEST_F(WebhookTest, EnglishTestPayloadUsesTheProductionEnvelope) {
 }
 
 TEST_F(WebhookTest, ChineseTestPayloadUsesTheProductionEnvelope) {
-  const auto payload_text = webhook::g_webhook_format.generate_test_json_payload(true);
+  const auto payload_text = webhook::g_webhook_format.generate_test_json_payload("zh");
   ASSERT_TRUE(nlohmann::json::accept(payload_text));
 
   const auto payload = nlohmann::json::parse(payload_text);
@@ -228,7 +228,7 @@ TEST_F(WebhookTest, ChineseTestPayloadUsesTheProductionEnvelope) {
 TEST_F(WebhookTest, ChineseTestPayloadSupportsTextAndJsonFormats) {
   webhook::g_webhook_format.set_format_type(webhook::format_type_t::TEXT);
   const auto text_payload = nlohmann::json::parse(
-    webhook::g_webhook_format.generate_test_json_payload(true)
+    webhook::g_webhook_format.generate_test_json_payload("zh")
   );
   EXPECT_EQ(text_payload.at("event_id"), -1);
   EXPECT_EQ(text_payload.at("event_type"), "webhook_test");
@@ -240,13 +240,30 @@ TEST_F(WebhookTest, ChineseTestPayloadSupportsTextAndJsonFormats) {
 
   webhook::g_webhook_format.set_format_type(webhook::format_type_t::JSON);
   const auto json_payload = nlohmann::json::parse(
-    webhook::g_webhook_format.generate_test_json_payload(true)
+    webhook::g_webhook_format.generate_test_json_payload("zh")
   );
   EXPECT_EQ(json_payload.at("event_id"), -1);
   EXPECT_EQ(json_payload.at("event_type"), "webhook_test");
   EXPECT_EQ(json_payload.at("event_title"), "Webhook 测试");
   EXPECT_EQ(json_payload.at("result"), "Webhook 接收地址已收到测试请求");
   EXPECT_EQ(json_payload.at("sample").at("audio"), "已启用");
+}
+
+TEST_F(WebhookTest, TraditionalChineseTestNotificationMatchesThePreview) {
+  for (const auto format : {webhook::format_type_t::MARKDOWN, webhook::format_type_t::TEXT, webhook::format_type_t::JSON}) {
+    webhook::g_webhook_format.set_format_type(format);
+    const auto payload = nlohmann::json::parse(webhook::g_webhook_format.generate_test_json_payload("zh_TW"));
+    EXPECT_EQ(payload.at("event_type"), "webhook_test");
+    if (format == webhook::format_type_t::JSON) {
+      EXPECT_EQ(payload.at("event_title"), "Webhook 測試");
+      EXPECT_EQ(payload.at("sample").at("audio"), "已啟用");
+    } else {
+      const auto content = payload.at(format == webhook::format_type_t::TEXT ? "text" : "markdown").at("content").get<std::string>();
+      EXPECT_NE(content.find("Sunshine Webhook 測試"), std::string::npos);
+      EXPECT_NE(content.find("事件型別"), std::string::npos);
+      EXPECT_NE(content.find("1920x1080，60 FPS，音訊已啟用"), std::string::npos);
+    }
+  }
 }
 
 TEST_F(WebhookTest, TestRetryCountRejectsValuesAboveThree) {

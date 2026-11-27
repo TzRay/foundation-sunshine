@@ -10,14 +10,18 @@ $InstallRoot = Resolve-MatPath $InstallRoot
 $installed = Get-Item -LiteralPath (Join-Path $InstallRoot 'tools/mat-capture/sunshine-plugin-mat-capture.exe')
 $hash = (Get-FileHash -LiteralPath $installed.FullName).Hash
 $components = @{}
+$capturePins = $null
 foreach ($name in 'sunshine-audio-route.exe','sunshine-plugin-mat-capture.exe','sunshine-plugin-object-tap','sunshine-sonic-mat-worker') {
     $pattern = if ($name.EndsWith('.exe')) { $name } else { "$name-*.dll" }
     $files = @(Get-ChildItem -LiteralPath $installed.DirectoryName -Filter $pattern -File | Where-Object {
         $relative = 'tools/mat-capture/'+$_.Name
         if ($ExpectedFiles) { $ExpectedFiles.ContainsKey($relative) }
         elseif ($_.Extension -eq '.dll') {
-            $record = Get-MatRetainedRecord $InstallRoot @{path=$relative;sha256=(Get-FileHash -LiteralPath $_.FullName).Hash}
-            !$record -or !(Test-Path -LiteralPath $record) -or [IO.File]::ReadAllText($record) -ne $relative
+            $digest = (Get-FileHash -LiteralPath $_.FullName).Hash
+            if (!(Test-MatRetainedLibrary $InstallRoot @{path=$relative;sha256=$digest})) { return $true }
+            # The same library can become active again after an Inno reinstall or downgrade.
+            if ($null -eq $capturePins) { $capturePins = Get-MatCapturePins $installed.FullName }
+            $capturePins[$_.Name] -eq $digest
         } else { $true }
     })
     if ($files.Count -ne 1) { throw "Expected one active MAT component matching $pattern" }
@@ -138,10 +142,7 @@ if ($Source -eq 'objects') {
     $result.taskSha256 = $taskHash
     $result.installationMatchesTask = $true
     if (!$Offline) {
-        $manager = Read-MatManager (Join-Path $stateDir 'manager.json') $applied
-        if (!$manager -or !$manager.manager_pid -or !$manager.manager_created) { throw 'Current MAT manager identity missing' }
-        $result.runningImage = [Sunshine.MatManagerImage]::Read($manager.manager_pid,$manager.manager_created)
-        if ($result.runningImage -ne $registered) { throw 'MAT manager running image differs from its task' }
+        $result.runningImage = Wait-MatManagerImage (Join-Path $stateDir 'manager.json') $applied $registered
         $result.runningImageMatchesTask = $true
     }
 }

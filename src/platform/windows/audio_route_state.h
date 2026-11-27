@@ -82,17 +82,24 @@ namespace audio_route {
       *this = std::move(next);
     }
 
-    template<class Read, class Write>
-    void enforce(RouteOwner requesting, Read read, Write write) const {
+    template<class Read, class Write, class Failed>
+    void enforce(RouteOwner requesting, Read read, Write write, Failed failed) const {
       if (owner != requesting || pending.pid) return;
-      std::exception_ptr first_failure;
       for (size_t role = 0; role < original.size(); ++role) {
         try {
           if (read(role) != endpoint) write(role, endpoint);
-        } catch (const std::exception &) {
-          if (!first_failure) first_failure = std::current_exception();
+        } catch (const std::exception &e) {
+          failed(role, e.what());
         }
       }
+    }
+
+    template<class Read, class Write>
+    void enforce(RouteOwner requesting, Read read, Write write) const {
+      std::exception_ptr first_failure;
+      enforce(requesting, read, write, [&](size_t, const char *) {
+        if (!first_failure) first_failure = std::current_exception();
+      });
       if (first_failure) std::rethrow_exception(first_failure);
     }
 

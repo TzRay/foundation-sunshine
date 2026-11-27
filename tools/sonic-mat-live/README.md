@@ -67,6 +67,39 @@ For a manual bed installation, the protected `install-bed.ps1` accepts `-Build`,
 The maintenance transaction drains the host and its capture child. It preserves
 an occupied, previously approved hash-named DLL until Windows releases the file.
 The protected record in `.mat-releases/retained` identifies its exact bytes.
+Native Inno packages remember the full SHA-256 digests of their seven MAT
+files. During an upgrade, Setup checks the old installation's ACLs before
+repairing permissions, then verifies the files after quiescence. A MAT-to-MAT
+update records both former library hashes as one protected entry under
+`.mat-releases/inno`. For older registered packages it can read the pinned
+library names and full digests from the previous capture image. A reinstall
+or downgrade can select a recorded library again.
+For a custom directory the installation and its inventory must be protected.
+An ancestor may allow creating siblings if ordinary users cannot delete or
+replace the existing path or change its permissions or attributes.
+On a confirmed local fixed NTFS volume root, Modify on the root itself is
+also allowed when users cannot delete children or change permissions or ownership.
+Substituted or network drive letters cannot supply this trusted root.
+The separate PowerShell maintenance entry requires an installation under Program Files.
+
+When installing a package without MAT over an older MAT installation, the
+previous native package inventory authenticates the whole runtime. Approved
+maintenance also publishes its input manifest to the protected
+`.mat-releases/maintenance-current.json` on install and rollback. Setup
+uses that inventory if all seven installed files match it, or the native
+package inventory if a later native install superseded it. For a
+legacy package, place its independently reviewed release manifest in
+`<install>/.mat-releases/inno-previous.json` and supply its approved SHA-256
+to Setup as `/MATPREVIOUSSHA256=<64 hex digits>`. The same approval allows
+conversion of a protected portable installation. Disable any separate,
+enabled MAT manager for this host first. Setup parks the verified, idle
+runtime under `.mat-releases/inno-disabled-<id>`. Setup restores it on exit
+if the file installation did not reach `ssPostInstall`. An interrupted move retains the directory as
+`inno-disabled.pending` for the next verified recovery. Once an ordinary
+package has registered its installation, recovery archives the former runtime.
+If the old approval is missing, it stays offline until the original manifest
+and its independent digest are supplied. Unknown files,
+insufficient permissions or occupied files stop the change.
 An occupied ordinary executable leaves the previous release in place. Run
 maintenance from the existing manager's signed-in session when it is active.
 Offline registration starts the manager on the next logon or demand. If the

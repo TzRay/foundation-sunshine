@@ -14,6 +14,18 @@
 #define MySmallBmp "@CMAKE_SOURCE_DIR@\assets\installer\wizard_small.bmp"
 #define MyLicenseFile "@CMAKE_SOURCE_DIR@\LICENSE"
 
+#if @SUNSHINE_MAT_CAPTURE_AVAILABLE@
+#define MatDir MySourceDir + "\tools\mat-capture\"
+#define TapHandle FindFirst(MatDir + "sunshine-plugin-object-tap-*.dll", 0)
+#define WorkerHandle FindFirst(MatDir + "sunshine-sonic-mat-worker-*.dll", 0)
+#define TapFile FindGetFileName(TapHandle)
+#define WorkerFile FindGetFileName(WorkerHandle)
+#define MatFileHash(Name) GetSHA256OfFile(MatDir + Name)
+#define MatPackageHashes MatFileHash("sunshine-plugin-mat-capture.exe") + "," + MatFileHash("sunshine-audio-route.exe") + "," + MatFileHash("verify-install.ps1") + "," + MatFileHash("mat-service.ps1") + "," + MatFileHash("LICENSE.MinHook.txt") + "," + MatFileHash(TapFile) + "," + MatFileHash(WorkerFile)
+#else
+#define MatPackageHashes "none"
+#endif
+
 [Setup]
 ; 基本设置
 AppId={{B16E5C0D-7B8A-4E3B-9F1A-2D4C6E8F0A1B}
@@ -248,6 +260,8 @@ Type: dirifempty; Name: "{app}\tools\library"
 ; Embedded only for PrepareToInstall; it is not part of the installed layout.
 Source: "{#MySourceDir}\scripts\cleanup-legacy-ds5.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "{#MySourceDir}\scripts\update-quiesce.ps1"; DestDir: "{tmp}"; Flags: dontcopy
+Source: "@CMAKE_SOURCE_DIR@\tools\sonic-mat-live\save-inno-mat-inventory.ps1"; DestDir: "{tmp}"; Flags: dontcopy
+Source: "@CMAKE_SOURCE_DIR@\tools\sonic-mat-live\mat-service.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 ; Main application
 Source: "{#MySourceDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion; Components: application
 Source: "{#MySourceDir}\zlib1.dll"; DestDir: "{app}"; Flags: ignoreversion; Components: application
@@ -481,6 +495,7 @@ Type: filesandordirs; Name: "{app}\assets\web.previous"
 //   Accent Line:    $0088D8  (RGB #D88800)  — accent bar
 
 var
+  MatUpgradePrepared, MatUpgradeApplied: Boolean;
   BrandPanel: TPanel;
   BrandLogo: TBitmapImage;
   BrandTitle: TNewStaticText;
@@ -1793,6 +1808,8 @@ begin
 end;
 
 // Restore everything PrepareToInstall moved or stopped when an update is refused or aborted.
+function RunMatInventory(const Action: String): Boolean; forward;
+
 procedure RestoreAfterAbortedUpdate();
 begin
   FinishWebUiBackup();
@@ -1805,6 +1822,15 @@ begin
   // A run that was cancelled before PrepareToInstall prepared a folder owns nothing to settle.
   if UpdateAppDir <> '' then
   begin
+    if MatUpgradeApplied then
+    begin
+      if PostInstallReached then
+      begin
+        if not RunMatInventory('Finish') then Log('Could not finalize the parked MAT inventory.');
+      end
+      else if not RunMatInventory('Restore') then
+        Log('Could not restore the parked MAT inventory. It is preserved for recovery.');
+    end;
     FinishWebUiBackup();
     SettleParkedImages(PostInstallReached);
     if not PostInstallReached then
@@ -1971,6 +1997,45 @@ begin
     end;
 end;
 
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, 'MatPackageHashesV1', '{#MatPackageHashes}');
+end;
+
+function RegisteredMatDirectory(): Boolean;
+var
+  Dir: String;
+begin
+  if not RegQueryStringValue(HKLM64, 'SOFTWARE\AlkaidLab\Sunshine', 'InstallDir', Dir) then
+    RegQueryStringValue(HKLM32, 'SOFTWARE\AlkaidLab\Sunshine', 'InstallDir', Dir);
+  Result := (Dir <> '') and (CompareText(RemoveBackslash(Dir), RemoveBackslash(ExpandConstant('{app}'))) = 0);
+end;
+
+function RunMatInventory(const Action: String): Boolean;
+var
+  Params, Digest, Previous: String;
+  Ordinary: Boolean;
+  ExitCode, I: Integer;
+begin
+  Result := False;
+  Previous := '';
+  if RegisteredMatDirectory() then Previous := GetPreviousData('MatPackageHashesV1', '');
+  Ordinary := Previous = 'none';
+  if Ordinary then Previous := '';
+  Digest := ExpandConstant('{param:MATPREVIOUSSHA256|}');
+  for I := 1 to Length(Previous) do
+    if Pos(LowerCase(Copy(Previous,I,1)), '0123456789abcdef,') = 0 then Exit;
+  for I := 1 to Length(Digest) do
+    if Pos(LowerCase(Copy(Digest,I,1)), '0123456789abcdef') = 0 then Exit;
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\save-inno-mat-inventory.ps1') +
+    '" -Inno -InstallRoot "' + RemoveBackslash(ExpandConstant('{app}')) + '" -Action ' + Action;
+  if Previous <> '' then Params := Params + ' -PackageHashes ' + Previous;
+  if Ordinary then Params := Params + ' -CommittedNoMat';
+  if Digest <> '' then Params := Params + ' -PreviousManifestSha256 ' + Digest;
+  Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, ExitCode, nil)
+    and (ExitCode = 0);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   CleanupScript, CleanupRoot, CleanupParameters, Report: String;
@@ -1978,6 +2043,23 @@ var
 begin
   Result := '';
   EmitInstallerEvent('prepare', 'running', 'PrepareToInstall', 0);
+  MatUpgradePrepared := False;
+  if DirExists(ExpandConstant('{app}\tools\mat-capture')) or DirExists(ExpandConstant('{app}\.mat-releases\inno-disabled.pending')) then
+  begin
+    if not RegisteredMatDirectory() and (ExpandConstant('{param:MATPREVIOUSSHA256|}') = '') then
+    begin
+      Result := 'An existing MAT directory is outside the registered Sunshine installation. Choose a clean location or migrate the approved release first.';
+      Exit;
+    end;
+    ExtractTemporaryFile('save-inno-mat-inventory.ps1');
+    ExtractTemporaryFile('mat-service.ps1');
+    if not RunMatInventory('Trust') or not RunMatInventory('Recover') then
+    begin
+      Result := 'The previous MAT installation or rollback inventory could not be verified. Its permissions and files have been preserved.';
+      Exit;
+    end;
+    MatUpgradePrepared := DirExists(ExpandConstant('{app}\tools\mat-capture'));
+  end;
   // before anything is copied or started in the install folder
   Result := HardenInstallDir();
   if Result <> '' then
@@ -2039,6 +2121,12 @@ begin
   end;
   if FileExists(ExpandConstant('{app}\tools\mat-capture\sunshine-plugin-mat-capture.exe')) then
   begin
+    if MatUpgradePrepared and not RunMatInventory('Image') then
+    begin
+      RestoreAfterAbortedUpdate();
+      Result := 'The installed capture executable does not match its approved release.';
+      Exit;
+    end;
     if not Exec(ExpandConstant('{app}\tools\mat-capture\sunshine-plugin-mat-capture.exe'),
       '--wait-for-stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     begin
@@ -2068,6 +2156,19 @@ begin
         RestoreAfterAbortedUpdate();
         RaiseException(FmtMessage(CustomMessage('MsgUpdateBlocked'), [Report]));
       end;
+    if MatUpgradePrepared then
+    begin
+#if @SUNSHINE_MAT_CAPTURE_AVAILABLE@
+      MatUpgradeApplied := RunMatInventory('Retain');
+#else
+      MatUpgradeApplied := RunMatInventory('Park');
+#endif
+      if not MatUpgradeApplied then
+      begin
+        RestoreAfterAbortedUpdate();
+        RaiseException('The previous MAT runtime is busy, unapproved or has an enabled manager. For a legacy package, supply its approved previous inventory.');
+      end;
+    end;
     JournalStart();
     EmitInstallerEvent('plan', 'running', PlannedInstallerSteps(), 0);
     InstallProgressPermille := -20;

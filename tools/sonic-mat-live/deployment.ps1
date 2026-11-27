@@ -1,3 +1,4 @@
+. "$PSScriptRoot/mat-service.ps1"
 function Get-MatRuntimeNames {
  return @('sunshine-audio-route.exe','sunshine-plugin-mat-capture.exe','sunshine-plugin-object-tap.dll','sunshine-sonic-mat-worker.dll')
 }
@@ -22,18 +23,6 @@ function Copy-MatDeploymentFile([string]$From,[string]$To,[string]$Hash){
  if((Get-FileHash -LiteralPath $To).Hash.ToLower() -ne $Hash){
   if($copied){Remove-Item -LiteralPath $To -Force}
   throw "Deployed binary differs from build manifest: $([IO.Path]::GetFileName($To))"
- }
-}
-function Assert-MatDeploymentAcl($Acl){
- $trusted=@('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
- $descriptor=[Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(),0)
- if($null -eq $descriptor.DiscretionaryAcl){throw 'Deployment requires a DACL'}
- if($Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){throw 'Deployment owner is not trusted'}
- $write=0x50000000 -bor [int][Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
- foreach($rule in $descriptor.DiscretionaryAcl){
-  if(([int]$rule.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -or $rule.AceType -eq 'AccessDenied'){continue}
-  if($rule.AceType -ne 'AccessAllowed'){throw 'Unsupported deployment ACL grant'}
-  if(($rule.AccessMask -band $write) -and $rule.SecurityIdentifier.Value -notin $trusted){throw 'Deployment permits untrusted writes'}
  }
 }
 function Assert-MatDeploymentEntry([string]$Path){

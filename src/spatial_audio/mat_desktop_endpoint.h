@@ -34,6 +34,12 @@ namespace spatial_audio {
     void check_running() const {
       if (record_->failed == stopped) throw std::runtime_error(std::string(field(record_->error)));
     }
+    std::string active_locked() const {
+      if (!record_->generation || record_->generation != record_->ready || record_->failed) return {};
+      std::string endpoint;
+      for (const auto c : field(record_->requested)) endpoint.push_back(static_cast<char>(c));
+      return endpoint;
+    }
     void set_error(const char *message) {
       const auto length = (std::min)(strlen(message), std::size(record_->error) - 1);
       memcpy(record_->error, message, length);
@@ -143,10 +149,22 @@ namespace spatial_audio {
     std::string active(ULONG *generation = nullptr) const {
       Lock lock(mutex_, *record_);
       if (generation) *generation = record_->generation;
-      if (!record_->generation || record_->generation != record_->ready || record_->failed) return {};
+      return active_locked();
+    }
+
+    struct Observation {
       std::string endpoint;
-      for (const auto c : field(record_->requested)) endpoint.push_back(static_cast<char>(c));
-      return endpoint;
+      ULONG generation = 0;
+      std::string error;
+    };
+    Observation observe() const {
+      try {
+        Lock lock(mutex_, *record_);
+        if (record_->failed) return {{}, record_->generation, std::string(field(record_->error))};
+        return {active_locked(), record_->generation, {}};
+      } catch (const std::runtime_error &e) {
+        return {{}, 0, e.what()};
+      }
     }
   };
 }

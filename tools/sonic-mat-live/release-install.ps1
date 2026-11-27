@@ -148,4 +148,5 @@ function Undo-MatInstallation([string]$Install,[string]$Transaction) {
             throw 'Restored host did not apply the original MAT configuration'
         }
     }
+    Publish-MatMaintenanceInventory $Install (Join-Path $Transaction 'previous.json')
 }

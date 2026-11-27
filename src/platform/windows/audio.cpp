@@ -20,6 +20,10 @@
   #include "src/spatial_audio/mat_desktop_route.h"
   #include "src/audio_sink_switch.h"
 #endif
+#include "audio_route_journal.h"
+#include "in_process_audio_route.h"
+#include <sddl.h>
+#include <wtsapi32.h>
 #include "mic_write.h"
 #include "misc.h"
 #include "src/audio_default_wait.h"
@@ -872,14 +876,47 @@ namespace platf::audio {
     HANDLE mmcss_task_handle = NULL;
   };
 
+  audio_route::DeferredAudioRoutes deferred_audio_routes;
+
+  std::wstring process_route_user() {
+    if (!platf::is_running_as_system()) return {}; // An interactive process keeps its own token.
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session))
+      throw std::system_error(GetLastError(), std::system_category(), "Identify the audio route session");
+    HANDLE raw = nullptr;
+    if (!WTSQueryUserToken(session, &raw)) {
+      const auto error = GetLastError();
+      if (error == ERROR_NO_TOKEN || error == ERROR_NO_SUCH_LOGON_SESSION) return {};
+      throw std::system_error(error, std::system_category(), "Identify the audio route user");
+    }
+    handle_t token(raw);
+    DWORD size = 0;
+    GetTokenInformation(token.get(), TokenUser, nullptr, 0, &size);
+    std::vector<BYTE> data(size);
+    if (!GetTokenInformation(token.get(), TokenUser, data.data(), size, &size))
+      throw std::system_error(GetLastError(), std::system_category(), "Read the audio route user");
+    LPWSTR sid = nullptr;
+    if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(data.data())->User.Sid, &sid))
+      throw std::system_error(GetLastError(), std::system_category(), "Identify the audio route SID");
+    auto free_sid = util::fail_guard([&] { LocalFree(sid); });
+    return sid;
+  }
+
   class audio_control_t: public ::platf::audio_control_t {
   public:
     std::optional<sink_t>
     sink_info() override {
       sink_t sink;
-
-      // Fill host sink name with the device_id of the current default audio device.
       {
+        std::lock_guard lock {assigned_sink_mutex};
+        try {
+          deferred_audio_routes.select_for_probe(process_route_user, process_route_user_, process_route_);
+          if (process_route_.assigned.empty()) release_process_route();
+        } catch (const std::exception &e) {
+          BOOST_LOG(warning) << "Deferred Windows audio route restoration: " << e.what();
+          return std::nullopt;
+        }
+        // Read the default endpoint against the same user's restoration state.
         // quiet: the caller says why there is none (audio::start_audio_control), once
         auto device = default_device_quiet(device_enum);
         if (!device) {
@@ -887,9 +924,19 @@ namespace platf::audio {
         }
 
         audio::wstring_t id;
-        device->GetId(&id);
+        if (FAILED(device->GetId(&id))) return std::nullopt;
 
-        sink.host = to_utf8(id.get());
+        // If the old console endpoint is still assigned after a transient
+        // restore failure, it must not become this stream's "host" baseline.
+        if (process_route_user_) {
+          try {
+            select_process_route_user();
+          } catch (const std::exception &e) {
+            BOOST_LOG(warning) << "Cannot read the previous Windows audio route: " << e.what();
+            return std::nullopt;
+          }
+        }
+        sink.host = to_utf8(process_route_.original_endpoint(eConsole, id.get()));
       }
 
       // Prepare to search for the device_id of the virtual audio sink device, this device can be
@@ -1091,26 +1138,6 @@ namespace platf::audio {
       return std::nullopt;
     }
 
-    bool
-    all_default_roles_match(const std::wstring &expected_device_id) {
-      for (int role = 0; role < (int) ERole_enum_count; ++role) {
-        device_t device;
-        auto status = device_enum->GetDefaultAudioEndpoint(
-          eRender,
-          (ERole) role,
-          &device);
-        if (FAILED(status) || !device) {
-          return false;
-        }
-
-        audio::wstring_t id;
-        if (FAILED(device->GetId(&id)) || expected_device_id != id.get()) {
-          return false;
-        }
-      }
-
-      return true;
-    }
 
     std::optional<std::wstring>
     default_device_id_for_role(int role) {
@@ -1131,98 +1158,62 @@ namespace platf::audio {
       return std::wstring { id.get() };
     }
 
-    std::optional<std::vector<std::optional<std::wstring>>>
-    capture_default_device_roles() {
-      std::vector<std::optional<std::wstring>> defaults;
-      defaults.reserve(ERole_enum_count);
-
-      for (int role = 0; role < (int) ERole_enum_count; ++role) {
-        auto device_id = default_device_id_for_role(role);
-        if (!device_id) {
-          BOOST_LOG(error) << "Couldn't read the default audio device for role ["sv << role << ']';
-          return std::nullopt;
-        }
-        defaults.emplace_back(std::move(*device_id));
-      }
-
-      return defaults;
+    auto read_role() {
+      return [this](size_t role) {
+        auto id = default_device_id_for_role(static_cast<int>(role));
+        if (!id) throw std::runtime_error("Cannot read the default audio endpoint for role " + std::to_string(role));
+        return std::move(*id);
+      };
     }
 
-    void
-    log_set_default_endpoint_failure(const std::string &sink, int role, HRESULT status) {
-      if (status == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || status == E_INVALIDARG) {
-        BOOST_LOG(warning) << "Audio sink not found: "sv << sink;
-      }
-      else {
-        BOOST_LOG(warning) << "Couldn't set ["sv << sink << "] to role ["sv << role << "]: 0x"sv
-                           << util::hex(status).to_string_view();
-      }
+    auto write_role() {
+      return [this](size_t role, const std::wstring &id) {
+        auto status = policy->SetDefaultEndpoint(id.c_str(), static_cast<ERole>(role));
+        if (FAILED(status))
+          throw std::system_error(static_cast<int>(status), std::system_category(), "Set default audio endpoint for role " + std::to_string(role));
+      };
     }
 
-    int
-    set_default_device_roles(
-      const std::wstring &device_id,
-      const std::string &sink,
-      const std::vector<std::optional<std::wstring>> &rollback_device_ids) {
-      for (int role = 0; role < (int) ERole_enum_count; ++role) {
-        auto status = policy->SetDefaultEndpoint(device_id.c_str(), (ERole) role);
-        if (FAILED(status)) {
-          log_set_default_endpoint_failure(sink, role, status);
-
-          for (int rollback_role = 0; rollback_role < role; ++rollback_role) {
-            const auto &rollback_device_id = rollback_device_ids[rollback_role];
-            if (!rollback_device_id) {
-              continue;
-            }
-
-            auto current_device_id = default_device_id_for_role(rollback_role);
-            if (current_device_id && *current_device_id == device_id) {
-              auto rollback_status = policy->SetDefaultEndpoint(
-                rollback_device_id->c_str(),
-                (ERole) rollback_role);
-              if (FAILED(rollback_status)) {
-                log_set_default_endpoint_failure(sink, rollback_role, rollback_status);
-              }
-            }
-          }
-
-          return -1;
-        }
-      }
-
-      return 0;
+    static void report_role_error(size_t role, const char *error) {
+      BOOST_LOG(warning) << "Windows audio route, role " << role << ": " << error;
     }
 
-    void
-    restore_assigned_sink() {
-      std::lock_guard lock { assigned_sink_mutex };
+    void select_process_route_user() {
+      const auto user = process_route_user();
+      if (process_route_user_ == user) return;
+      if (process_route_user_)
+        throw std::runtime_error("The Windows audio route belongs to another signed-in user");
+      process_route_ = deferred_audio_routes.take(user);
+      process_route_user_ = user;
+    }
 
-      const auto &sink = assigned_sink;
-      if (!config::audio.keep_sink_default || sink.empty()) {
-        return;
-      }
+    bool release_process_route() {
+      if (!process_route_.outstanding()) return true;
+      select_process_route_user();
+      return process_route_.release(read_role(), write_role(), report_role_error);
+    }
 
-      if (assigned_sink_device_id && all_default_roles_match(*assigned_sink_device_id)) {
-        return;
-      }
+    bool apply_process_route(const std::string &host, const std::string &target, bool keep) {
+      if (!process_route_user_ && deferred_audio_routes.empty() && (target.empty() || (host == target && !keep))) return true;
+      select_process_route_user();
+      return process_route_.apply(host, target, keep, audio_route::BedRouteJournal::new_owner,
+        [this](const auto &sink) { return set_format(sink); }, read_role(), write_role(), report_role_error);
+    }
 
-      auto rollback_device_ids = capture_default_device_roles();
-      if (!rollback_device_ids) {
-        return;
-      }
-
-      auto virtual_sink_info = extract_virtual_sink_info(sink);
-      if (virtual_sink_info) {
-        BOOST_LOG(info) << "Restoring virtual audio sink after default device changed";
-        notify_virtual_sink_managed();
-      }
-      else {
-        BOOST_LOG(info) << "Restoring selected audio sink after default device changed";
-      }
-
-      if (!assigned_sink_device_id ||
-          set_default_device_roles(*assigned_sink_device_id, sink, *rollback_device_ids)) {
-        BOOST_LOG(warning) << "Couldn't restore selected audio sink after default device changed";
+    void restore_assigned_sink() {
+      std::lock_guard lock {assigned_sink_mutex};
+      if (!config::audio.keep_sink_default || process_route_.assigned.empty()) return;
+      try {
+        select_process_route_user();
+        auto write = write_role();
+        bool changed = false;
+        process_route_.roles.enforce(process_route_.roles.owner, read_role(), [&](size_t role, const auto &id) {
+          write(role, id);
+          changed = true;
+        });
+        if (changed && extract_virtual_sink_info(process_route_.assigned)) notify_virtual_sink_managed();
+      } catch (const std::exception &e) {
+        BOOST_LOG(warning) << "Could not keep the selected Windows audio endpoint: " << e.what();
       }
     }
 
@@ -1339,42 +1330,47 @@ namespace platf::audio {
     std::optional<audio_route::Handle> route_user;
     std::unique_ptr<spatial_audio::MatDesktopRoute> route;
     std::string route_sink;
+#endif
     std::optional<bool> apply_session_sink(const std::string &host, const std::string &target, bool keep, bool &restore) override {
       std::lock_guard lock {assigned_sink_mutex};
       try {
+#ifdef SUNSHINE_USER_AUDIO_ROUTE
         if (!route_backend_selected) {
-          route_user = audio_route::session_helper_user(spatial_audio::MatDesktopRoute::available(), platf::is_running_as_system(),
-            [](bool &no_user) { return platf::retrieve_users_token(false, no_user); });
+          if (!process_route_.outstanding()) {
+            route_user = audio_route::session_helper_user(spatial_audio::MatDesktopRoute::available(), platf::is_running_as_system(),
+              [](bool &no_user) { return platf::retrieve_users_token(false, no_user); });
+          }
           route_backend_selected = true;
         }
-        if (!route_user) return std::nullopt;
-        audio_sink_switch::apply_user_route(route, route_sink, host, target, keep, [&](const auto &sink, bool enforce) {
-          auto id = set_format(sink);
-          if (!id) throw std::runtime_error("Cannot set the selected audio endpoint format");
-          auto next = std::make_unique<spatial_audio::MatDesktopRoute>();
-          next->acquire_as(*route_user, to_utf8(*id), std::chrono::steady_clock::now() + std::chrono::seconds(5), {}, enforce);
-          return next;
-        });
-        restore = bool(route);
-        return true;
+        if (route_user) {
+          audio_sink_switch::apply_user_route(route, route_sink, host, target, keep, [&](const auto &sink, bool enforce) {
+            auto id = set_format(sink);
+            if (!id) throw std::runtime_error("Cannot set the selected audio endpoint format");
+            auto next = std::make_unique<spatial_audio::MatDesktopRoute>();
+            next->acquire_as(*route_user, to_utf8(*id), std::chrono::steady_clock::now() + std::chrono::seconds(5), {}, enforce);
+            return next;
+          });
+          restore = bool(route);
+          return true;
+        }
+#endif
+        const auto okay = apply_process_route(host, target, keep);
+        restore = process_route_.outstanding();
+        return okay;
       } catch (const std::exception &e) {
-        BOOST_LOG(error) << "Windows user audio route: " << e.what();
+        if (process_route_.outstanding()) restore = true;
+        BOOST_LOG(error) << "Windows audio route: " << e.what();
         return false;
       }
     }
-#endif
 
-    int
-    set_sink(const std::string &sink) override {
-      std::lock_guard lock { assigned_sink_mutex };
-
-      return set_sink_locked(sink);
+    int set_sink(const std::string &sink) override {
+      bool restore = false;
+      return apply_session_sink({}, sink, true, restore).value_or(false) ? 0 : -1;
     }
 
-    bool
-    restore_sink_if_assigned(const std::string &sink) override {
-      std::lock_guard lock { assigned_sink_mutex };
-
+    bool restore_sink_if_assigned(const std::string &) override {
+      std::lock_guard lock {assigned_sink_mutex};
 #ifdef SUNSHINE_USER_AUDIO_ROUTE
       if (route_user) {
         route.reset();
@@ -1382,80 +1378,22 @@ namespace platf::audio {
         return true;
       }
 #endif
-      if (assigned_sink.empty()) {
-        BOOST_LOG(debug) << "Audio sink was not assigned by Sunshine; skipping restoration";
-        return true;
+      try {
+        release_process_route();
+      } catch (const std::exception &e) {
+        BOOST_LOG(warning) << "Windows audio route restoration: " << e.what();
       }
-
-      if (!assigned_sink_device_id) {
-        BOOST_LOG(debug) << "Skipping audio sink restoration because the assigned device is unavailable";
-        return true;
-      }
-
-      bool restored_any {};
-      for (int role = 0; role < (int) ERole_enum_count; ++role) {
-        auto current_device_id = default_device_id_for_role(role);
-        if (!current_device_id || *current_device_id != *assigned_sink_device_id) {
-          continue;
-        }
-
-        const auto &original_device_id = original_default_device_roles[role];
-        if (!original_device_id || *original_device_id == *assigned_sink_device_id) {
-          continue;
-        }
-
-        auto status = policy->SetDefaultEndpoint(original_device_id->c_str(), (ERole) role);
-        if (FAILED(status)) {
-          log_set_default_endpoint_failure("the original audio sink"s, role, status);
-          continue;
-        }
-
-        restored_any = true;
-      }
-
-      BOOST_LOG(debug) << (restored_any ?
-                             "Restored the original audio sink roles after streaming"sv :
-                             "Skipped audio sink restoration because no assigned role changed"sv);
-      assigned_sink.clear();
-      assigned_sink_device_id.reset();
-      original_default_device_roles.clear();
+      // The Windows backend handles restoration per role. An all-role fallback
+      // would override devices the user selected while streaming.
       return true;
     }
 
-    bool
-    has_assigned_sink() override {
-      std::lock_guard lock { assigned_sink_mutex };
+    bool has_assigned_sink() override {
+      std::lock_guard lock {assigned_sink_mutex};
 #ifdef SUNSHINE_USER_AUDIO_ROUTE
       if (route_user) return bool(route);
 #endif
-      return !assigned_sink.empty();
-    }
-
-  private:
-    int
-    set_sink_locked(const std::string &sink) {
-      assigned_sink.clear();
-      assigned_sink_device_id.reset();
-      original_default_device_roles.clear();
-
-      auto device_id = set_format(sink);
-      if (!device_id) {
-        return -1;
-      }
-
-      auto original_device_roles = capture_default_device_roles();
-      if (!original_device_roles) {
-        return -1;
-      }
-
-      if (set_default_device_roles(*device_id, sink, *original_device_roles)) {
-        return -1;
-      }
-
-      assigned_sink = sink;
-      assigned_sink_device_id = *device_id;
-      original_default_device_roles = std::move(*original_device_roles);
-      return 0;
+      return process_route_.outstanding();
     }
 
   public:
@@ -1699,6 +1637,13 @@ namespace platf::audio {
     }
 
     ~audio_control_t() override {
+      if (process_route_.outstanding()) {
+        // One retry at final cleanup; leave an unavailable endpoint for the
+        // next context under this same Windows user.
+        restore_sink_if_assigned({});
+        if (process_route_.outstanding())
+          deferred_audio_routes.defer(*process_route_user_, std::move(process_route_));
+      }
       if (device_arrival_registered && device_enum) {
         device_enum->UnregisterEndpointNotificationCallback(&device_arrival);
       }
@@ -1709,9 +1654,8 @@ namespace platf::audio {
     audio_default_wait::gate_t default_output_gate;
     device_arrival_t device_arrival { default_output_gate };
     bool device_arrival_registered = false;
-    std::string assigned_sink;
-    std::optional<std::wstring> assigned_sink_device_id;
-    std::vector<std::optional<std::wstring>> original_default_device_roles;
+    audio_route::InProcessAudioRoute process_route_;
+    std::optional<std::wstring> process_route_user_;
     std::mutex assigned_sink_mutex;
     std::chrono::steady_clock::time_point last_virtual_sink_notification {};
     std::mutex last_virtual_sink_notification_mutex;

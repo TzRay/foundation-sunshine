@@ -241,6 +241,12 @@ static void PendingCaptureLaunch() {
   CheckPipe(refusal.find("cancelled") != std::string::npos && refusal.find("Restart Sunshine") != std::string::npos &&
     denied.await_launch(Clock::now() + 1s, {}).message == refusal && !denied.process,
     "A new connection changed an explicit authorization refusal");
+  spatial_audio::MatCaptureLaunch standard_user;
+  standard_user.desktop = std::make_shared<spatial_audio::MatDesktopEndpoint>(
+    L"Local\\SunshineTestMatUnavailable-" + std::to_wstring(GetCurrentProcessId()), true);
+  standard_user.finish_launch(nullptr, ERROR_ELEVATION_REQUIRED);
+  CheckPipe(standard_user.await_launch(Clock::now(), {}).message.find("same Windows account") != std::string::npos &&
+    !standard_user.desktop && !standard_user.process, "An unavailable same-account launch kept a pending endpoint");
 }
 
 static void FailedRouteCleanup(bool cancelled) {

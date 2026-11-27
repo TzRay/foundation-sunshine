@@ -40,8 +40,13 @@ namespace spatial_audio {
       std::lock_guard lock(mutex);
       process = child;
       if (!child) {
-        error = code == ERROR_CANCELLED ? "MAT authorization was cancelled. Restart Sunshine and approve the capture request to retry." :
-          "MAT capture could not start (Windows error " + std::to_string(code) + "). Restart Sunshine to retry.";
+        if (code == ERROR_CANCELLED) {
+          error = "MAT authorization was cancelled. Restart Sunshine and approve the capture request to retry.";
+        } else if (code == ERROR_ELEVATION_REQUIRED) {
+          error = "MAT capture requires the Sunshine service or elevation of the same Windows account.";
+        } else {
+          error = "MAT capture could not start (Windows error " + std::to_string(code) + "). Restart Sunshine to retry.";
+        }
         desktop.reset();
       }
       changed.notify_all();
@@ -181,8 +186,7 @@ namespace spatial_audio {
                                   type == TokenElevationTypeLimited;
           if (token) CloseHandle(token);
           if (!elevated && !same_account_uac) {
-            std::lock_guard lock(state->mutex);
-            state->error = "MAT capture requires the Sunshine service or elevation of the same Windows account.";
+            state->finish_launch(nullptr, ERROR_ELEVATION_REQUIRED);
             return;
           }
           HANDLE process = nullptr;

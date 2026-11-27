@@ -119,6 +119,12 @@ int main() {
       sonic_live::mat_exit_code(true, false, true, false, false, 1) == 1 &&
       sonic_live::mat_exit_code(true, true, true, false, true, 1) == 1,
       "unknown startup failure, failed route restoration, and unclean started helper remain nonretryable");
+    check(sonic_live::current_endpoint_cycle(1'099, 1'000, 1'000) &&
+      sonic_live::current_endpoint_cycle(901, 1'000, 1'000) &&
+      !sonic_live::current_endpoint_cycle(900, 1'000, 1'000) &&
+      !sonic_live::current_endpoint_cycle(1'100, 1'000, 1'000) &&
+      !sonic_live::current_endpoint_cycle(UINT64_MAX, 1'000, 1'000),
+      "endpoint freshness accepts bounded clock skew in either direction");
     sonic_live::NativeOutputWatchdog watch;
     check(!watch.expired(5000), "idle without source");
     watch.submit(false);

@@ -3,6 +3,12 @@
 #include <optional>
 
 namespace sonic_live {
+  // Endpoint drivers can timestamp a packet slightly ahead of the local QPC.
+  inline bool current_endpoint_cycle(uint64_t captured, uint64_t now, uint64_t frequency) {
+    const auto distance = captured > now ? captured - now : now - captured;
+    return distance < frequency / 10;
+  }
+
   // One source round is 480 samples. The carrier delivers a cycle after two
   // rounds. Warm-up cycles advance the worker but do not consume source rounds.
   class NativeOutputWatchdog {

@@ -102,7 +102,8 @@ class NativeSession {
         progress = GetTickCount64();
         std::lock_guard lock(pipe_.mutex);
         watchdog_.output(source.phase());
-        const bool current_source = source.phase() == 2 && (!endpoint_clocked() || Qpc() - qpc < receiver::hz() / 10);
+        const bool current_source = source.phase() == 2 &&
+          (!endpoint_clocked() || sonic_live::current_endpoint_cycle(qpc, Qpc(), receiver::hz()));
         if (pipe_.record_encoded_cycle(current_source, qpc, domain_, progress)) {
           printf("NATIVE_MAT_READY source=%s carrierBytes=61440 inputRenderer=0x%llx fileInput=0\n", sourceKind_, domain_);
           printf("CARRIER_FORMAT pc=0x%04x pd=%u carrierRate=192000 carrierChannels=8\n",

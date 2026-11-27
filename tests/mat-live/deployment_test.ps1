@@ -4,7 +4,7 @@ $root = (New-Item -ItemType Directory -Path $Output).FullName
 $fixtureRoot = $root
 $src = (Resolve-Path "$PSScriptRoot/../../tools/sonic-mat-live").Path
 $kit = (New-Item -ItemType Directory -Path (Join-Path $root 'kit')).FullName
-foreach ($name in 'deployment','release-files','release-install','mat-service','install-bed','restore-mat-release','new-release-manifest') {
+foreach ($name in 'deployment','release-files','release-install','mat-service','install-bed','restore-mat-release','new-release-manifest','register-mat-maintenance','deploy-approved-release') {
     Copy-Item -LiteralPath "$src/$name.ps1" -Destination $kit
 }
 # Shadow OS integration only in the disposable kit. Verify paths remain below
@@ -31,13 +31,18 @@ function Move-MatUnit([string]$From,[string]$To) {
 }
 '@
 Add-Content -LiteralPath "$kit/mat-service.ps1" -Value @'
-function Get-MatServiceTarget([string]$InstallRoot) { Assert-MatDeploymentEntry $InstallRoot; return @{ProcessId=1234} }
+function Get-MatServiceTarget([string]$InstallRoot) {
+    Assert-MatDeploymentEntry $InstallRoot
+    if ($fixture.otherService) { throw 'Fixture service belongs to another installation' }
+    return @{ProcessId=1234}
+}
 function Get-MatServiceRunning { return $fixture.running }
 function Get-MatWrapperProcesses([string]$InstallRoot) {
     if ($fixture.wrapperDrain -gt 0) { $fixture.wrapperDrain--; return @{Id=1234} }
     if ($fixture.running) { return [pscustomobject]@{Id=1234;StartTime=[DateTime]::FromFileTimeUtc($fixture.epoch-1)} }
 }
 function Get-MatHostIdentity([string]$InstallRoot) {
+    if ($fixture.workerDrain -gt 0) { $fixture.workerDrain--; return @{Id=98765;Created=$fixture.epoch} }
     if ($fixture.running) { return [pscustomobject]@{Id=98765; Created=$fixture.epoch} }
 }
 function Start-MatHost {
@@ -46,9 +51,21 @@ function Start-MatHost {
     $text = '{0} "{1}" "{2}"' -f [int]$settings.Enabled,$settings.Source,$settings.Sink.Replace('\','\\').Replace('"','\"')
     [IO.File]::WriteAllText("$testConfig.mat-98765-$($fixture.epoch)",$text+[char]10)
 }
-function Stop-MatHost([string]$InstallRoot) { $fixture.running=$false; $fixture.stops++; Wait-MatHostExit $InstallRoot }
+function Stop-Service([string]$Name) {
+    if ($Name -ne 'SunshineService' -or !$fixture.running) { throw 'Unexpected fixture stop' }
+    $fixture.running=$false
+}
+function Get-Service([string]$Name) {
+    if ($Name -ne 'SunshineService') { throw 'Unexpected fixture service name' }
+    $service = [pscustomobject]@{}
+    $service | Add-Member ScriptMethod WaitForStatus { param($Status,$Timeout)
+        if ($Status -ne 'Stopped' -or $fixture.running) { throw 'Fixture service did not stop' }
+    }
+    return $service
+}
 function Wait-MatManager($Applied,[string]$State,[string]$StateFile) {
     if (!$fixture.running -or $Applied.Created -ne $fixture.epoch) { throw 'Stale test host' }
+    $fixture.managerRunning=$true
     return @{state=$State}
 }
 '@
@@ -57,8 +74,14 @@ function Get-MatPcmTask { return $null }
 function Install-MatPcmTask([string]$Install,[string]$Config,[string]$Output,[bool]$Start) {
     $fixture.registered++
     $fixture.registrationStarted = $Start
+    $fixture.managerRunning = $Start
+    $fixture.taskEnabled = $true
 }
-function Suspend-MatPcmTask {}
+function Suspend-MatPcmTask([switch]$KeepEnabled) {
+    if ($KeepEnabled -and !$fixture.managerRunning) { throw 'Unexpected cleanup of an idle fixture manager' }
+    $fixture.managerRunning = $false
+    if (!$KeepEnabled) { $fixture.taskEnabled = $false }
+}
 '@
 function Stop-Service { throw 'Fixture attempted a real service operation' }
 function Start-Service { throw 'Fixture attempted a real service operation' }
@@ -70,6 +93,27 @@ function Register-ScheduledTask { throw 'Fixture attempted a real task operation
 . "$kit/release-files.ps1"
 . "$kit/release-install.ps1"
 . "$kit/mat-service.ps1"
+# Run the production Stop-MatHost against a private executable that accepts
+# only the expected drain command. Its log is outside the approved runtime.
+$compiler = Join-Path ([Environment]::GetFolderPath('Windows')) 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+$drainCommand = Join-Path $root 'Drain.cs'
+$inertCapture = Join-Path $root 'Drain.exe'
+$env:SUNSHINE_TEST_CAPTURE_DRAIN_LOG = Join-Path $root 'capture-drains.log'
+[IO.File]::WriteAllText($drainCommand,@'
+using System;
+using System.IO;
+class Drain {
+    static int Main(string[] args) {
+        if (args.Length != 1 || args[0] != "--wait-for-stop") return 2;
+        var log = Environment.GetEnvironmentVariable("SUNSHINE_TEST_CAPTURE_DRAIN_LOG");
+        File.AppendAllText(log, AppDomain.CurrentDomain.BaseDirectory + Environment.NewLine);
+        if (File.Exists(log + ".fail")) return 3;
+        return 0;
+    }
+}
+'@)
+& $compiler /nologo /target:exe "/out:$inertCapture" $drainCommand
+if ($LASTEXITCODE) { throw 'Private drain fixture compilation failed' }
 function Make-Package([string]$Version,[string]$WebVersion) {
     $p = Join-Path $root $Version
     $runtime = [IO.Directory]::CreateDirectory("$p/tools/mat-capture").FullName
@@ -79,6 +123,7 @@ function Make-Package([string]$Version,[string]$WebVersion) {
     [IO.File]::WriteAllText("$p/assets/web/index.html","homepage $WebVersion")
     foreach ($ext in 'css','js') { [IO.File]::WriteAllText("$p/assets/web/assets/app-$WebVersion.$ext",'asset') }
     foreach ($name in Get-MatRuntimeNames) {
+        if ($name -eq 'sunshine-plugin-mat-capture.exe') { [IO.File]::Copy($inertCapture,"$runtime/$name"); continue }
         [IO.File]::WriteAllText("$runtime/$name","inert $Version $name")
         if ($name.EndsWith('.dll')) {
             $suffix = (Get-FileHash -LiteralPath "$runtime/$name").Hash.ToLowerInvariant().Substring(0,16)
@@ -129,7 +174,9 @@ foreach ($hostPackage in $false,$true) {
             $offline=!($running -or $verify)
             if ($fixture.running -ne $running -or $r.components.offline -ne $offline -or
                 (!$offline -and $r.host.Created -le $epoch) -or ($offline -and $fixture.epoch -ne $epoch) -or
-                $r.components.source -ne 'bed') { throw 'Incorrect verification or post-install service state' }
+                $fixture.managerRunning -ne $running -or !$fixture.taskEnabled -or $r.components.source -ne 'bed') {
+                throw 'Incorrect verification or post-install service/task state'
+            }
             if ($hostPackage -and !$offline -and
                 ($r.serviceWrapper.Id -ne 1234 -or $r.host.Id -ne 98765 -or $r.serviceWrapper.Created -eq $r.host.Created)) {
                 throw 'Wrapper and worker lifetimes were not verified independently'
@@ -190,14 +237,25 @@ Require-Failure { & "$kit/install-bed.ps1" @legacy } 'installed service binary l
 $legacy.Remove('HostPackage')
 $legacy.ApprovedManifest="$root/C-legacy.json"
 $legacy.Build="$root/C/tools/mat-capture"
+function Assert-ComponentDrain([int]$Before) {
+    $entries = [IO.File]::ReadAllLines($env:SUNSHINE_TEST_CAPTURE_DRAIN_LOG)
+    if ($entries.Length -ne $Before+1 -or $entries[-1].TrimEnd('\') -ne (Join-Path $install 'tools/mat-capture') -or
+        $fixture.wrapperDrain -or $fixture.workerDrain) { throw 'Stopped component transaction did not drain wrapper, worker and installed capture' }
+}
+$fixture.wrapperDrain=1; $fixture.workerDrain=1
+$beforeDrain=[IO.File]::ReadAllLines($env:SUNSHINE_TEST_CAPTURE_DRAIN_LOG).Length
 $componentResult = & "$kit/install-bed.ps1" @legacy
+Assert-ComponentDrain $beforeDrain
 if ([IO.File]::ReadAllText((Join-Path $install $MatWrapper)) -ne 'service A' -or
     (Test-Path (Join-Path $componentResult.backup "previous/$MatWrapper"))) { throw 'Component package replaced wrapper' }
 $journalFile=Join-Path $componentResult.backup 'journal.json'
 $oldJournal=Get-Content $journalFile -Raw -Encoding utf8 | ConvertFrom-Json
 $oldJournal.PSObject.Properties.Remove('fullHost')
 $oldJournal | ConvertTo-Json | Set-Content $journalFile -Encoding utf8
+$fixture.wrapperDrain=1; $fixture.workerDrain=1
+$beforeDrain=[IO.File]::ReadAllLines($env:SUNSHINE_TEST_CAPTURE_DRAIN_LOG).Length
 & "$kit/restore-mat-release.ps1" -Transaction $componentResult.backup -InstallRoot $install | Out-Null
+Assert-ComponentDrain $beforeDrain
 Assert-MatRelease $install $a -FullHost
 # A baseline that genuinely lacked a wrapper can be restored to that exact state.
 $path=Join-Path $install $MatWrapper
@@ -265,7 +323,6 @@ $pub = "$objectRoot/config/sunshine.conf.mat-$PID-$($testOwner.Created)"
 $code = Join-Path $root 'inert.cs'
 [IO.File]::WriteAllText($code,'class Inert { static void Main() { System.Threading.Thread.Sleep(30000); } }')
 $exe = Join-Path $component 'sunshine-plugin-mat-capture.exe'
-$compiler = Join-Path ([Environment]::GetFolderPath('Windows')) 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 & $compiler /nologo /target:exe "/out:$exe" $code
 if ($LASTEXITCODE) { throw 'Inert process fixture compilation failed' }
 $reader = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru

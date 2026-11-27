@@ -57,8 +57,11 @@ function Wait-MatHostExit([string]$InstallRoot) {
     }
 }
 function Stop-MatHost([string]$InstallRoot) {
-    Stop-Service SunshineService
-    (Get-Service SunshineService).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20))
+    if (Get-MatServiceRunning $InstallRoot) {
+        Stop-Service SunshineService
+        (Get-Service SunshineService).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20))
+    }
+    # SCM may already say Stopped while the wrapper, host, or its publisher is exiting.
     Wait-MatHostExit $InstallRoot
     $capture = Join-Path $InstallRoot 'tools/mat-capture/sunshine-plugin-mat-capture.exe'
     if (Test-Path -LiteralPath $capture -PathType Leaf) {
@@ -130,7 +133,7 @@ function Read-MatManager([string]$Path,$Applied) {
             $reader = [IO.StreamReader]::new($stream,[Text.Encoding]::UTF8)
             $manager = $reader.ReadToEnd() | ConvertFrom-Json
         } finally { $stream.Dispose() }
-    } catch [IO.IOException] { return }
+    } catch [IO.IOException], [UnauthorizedAccessException] { return }
     if ($manager.applied_host_pid -eq $Applied.Id -and $manager.applied_host_created -eq $Applied.Created -and
         $manager.source -eq $Applied.Source) { return $manager }
 }

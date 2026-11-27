@@ -11,12 +11,13 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/deployment.ps1"
 . "$PSScriptRoot/release-files.ps1"
-Assert-MatMaintenanceLocation $InstallRoot $PSScriptRoot
+$install = Resolve-MatPath $InstallRoot
+Assert-MatMaintenanceLocation $install $PSScriptRoot
 foreach ($name in 'register-mat-maintenance.ps1','install-bed.ps1','deployment.ps1','release-files.ps1','release-install.ps1','mat-service.ps1','deploy-approved-release.ps1') {
     Assert-MatProtectedPath (Join-Path $PSScriptRoot $name)
 }
-$install = Resolve-MatPath $InstallRoot
 Assert-MatProtectedPath (Join-Path $install 'config/sunshine.conf')
+[void](Get-MatServiceTarget $install)
 $profileDir = Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N'))
 Initialize-MatDeploymentDirectory $profileDir
 $approved = Join-Path $profileDir 'approved.json'

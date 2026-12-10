@@ -9,10 +9,134 @@ function Resolve-MatPath([string]$Path) {
     if ($full.Length -gt [IO.Path]::GetPathRoot($full).Length) { $full = $full.TrimEnd('\') }
     return $full
 }
+function Assert-MatDeploymentAcl($Acl,[switch]$Ancestor,[switch]$VolumeRoot){
+ $trusted=@('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+ $descriptor=[Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(),0)
+ if($null -eq $descriptor.DiscretionaryAcl){throw 'Deployment requires a DACL'}
+ if($Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){throw 'Deployment owner is not trusted'}
+ # An existing protected child cannot be replaced by permission to create a
+ # sibling. Its parent must still protect deletion, attributes and ownership.
+ $write=0x50000000 -bor [int][Security.AccessControl.FileSystemRights]'DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+ if(!$Ancestor -or !$VolumeRoot){$write=$write -bor [int][Security.AccessControl.FileSystemRights]'WriteAttributes,WriteExtendedAttributes,Delete'}
+ if(!$Ancestor){$write=$write -bor [int][Security.AccessControl.FileSystemRights]'Write'}
+ foreach($rule in $descriptor.DiscretionaryAcl){
+  if(([int]$rule.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -or $rule.AceType -eq 'AccessDenied'){continue}
+  if($rule.AceType -ne 'AccessAllowed'){throw 'Unsupported deployment ACL grant'}
+  if(($rule.AccessMask -band $write) -and $rule.SecurityIdentifier.Value -notin $trusted){throw 'Deployment permits untrusted writes'}
+ }
+}
+function Get-MatVolumeMapping([string]$Root) {
+    if (!('Sunshine.MatVolume' -as [type])) {
+        Add-Type -Namespace Sunshine -Name MatVolume -MemberDefinition @'
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        public static extern bool GetVolumeNameForVolumeMountPointW(string root, System.Text.StringBuilder volume, int size);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        public static extern bool GetVolumePathNamesForVolumeNameW(string volume, [Out] char[] paths, int size, out int needed);
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        public static extern uint QueryDosDeviceW(string name, System.Text.StringBuilder device, int size);
+'@
+    }
+    $volume = [Text.StringBuilder]::new(64)
+    if (![Sunshine.MatVolume]::GetVolumeNameForVolumeMountPointW($Root,$volume,$volume.Capacity) -or
+        $volume.ToString() -notmatch '^\\\\\?\\(Volume\{[0-9a-f-]{36}\})\\\z') { throw "Unverified volume mount point: $Root" }
+    $targets = foreach ($name in $Root.Substring(0,2),$Matches[1]) {
+        $target = [Text.StringBuilder]::new(1024)
+        if (![Sunshine.MatVolume]::QueryDosDeviceW($name,$target,$target.Capacity)) { throw "Unverified volume device: $name" }
+        $target.ToString()
+    }
+    $size = 0
+    [void][Sunshine.MatVolume]::GetVolumePathNamesForVolumeNameW($volume.ToString(),$null,0,[ref]$size)
+    if ($size -le 0) { throw "Unverified volume paths: $Root" }
+    $paths = [char[]]::new($size)
+    if (![Sunshine.MatVolume]::GetVolumePathNamesForVolumeNameW($volume.ToString(),$paths,$paths.Length,[ref]$size)) {
+        throw "Unverified volume paths: $Root"
+    }
+    $drive = [IO.DriveInfo]::new($Root)
+    return @{Drive=$targets[0]; Volume=$targets[1]; Mounted=($Root -in (-join $paths).Split([char]0));
+        FixedNtfs=($drive.DriveType -eq 'Fixed' -and $drive.DriveFormat -eq 'NTFS')}
+}
 function Get-MatRetainedRecord([string]$Install,$File) {
     if ($File.path -notmatch '^tools/mat-capture/(sunshine-plugin-object-tap|sunshine-sonic-mat-worker)-([0-9a-f]{16})\.dll$' -or
         $File.sha256.Substring(0,16) -ne $Matches[2]) { return }
     return Join-Path $Install ('.mat-releases/retained/'+$Matches[1]+'-'+$File.sha256)
+}
+function Assert-MatInventoryPath([string]$Path,[string]$InstallRoot) {
+    $full = Resolve-MatPath $Path
+    $root = Resolve-MatPath $InstallRoot
+    if ($full -notmatch '^[a-z]:\\') { throw "Local protected inventory path required: $Path" }
+    if ($full -ne $root -and !$full.StartsWith($root.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)) { throw "MAT inventory outside installation: $Path" }
+    $anchor = [Environment]::GetFolderPath('ProgramFiles')
+    $ancestor = $false
+    while ($full) {
+        $item = Get-Item -LiteralPath $full -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Reparse point in MAT inventory: $full" }
+        $volumeRoot = $false
+        if ($full -eq [IO.Path]::GetPathRoot($full)) {
+            # Resolve the drive in this process's DOS namespace. A substituted
+            # directory hides its real parents even when its own ACL looks safe.
+            $mapping = Get-MatVolumeMapping $full
+            if (!$mapping.Mounted -or $mapping.Drive -notmatch '^\\Device\\[^\\]+\z' -or $mapping.Drive -ne $mapping.Volume) {
+                throw "Drive does not directly name its mounted volume: $full"
+            }
+            $volumeRoot = $mapping.FixedNtfs
+        }
+        Assert-MatDeploymentAcl (Get-Acl -LiteralPath $full) -Ancestor:$ancestor -VolumeRoot:$volumeRoot
+        if ($full -eq $anchor) { break }
+        if ($full -eq $root) { $ancestor = $true }
+        $full = [IO.Path]::GetDirectoryName($full)
+    }
+}
+function Test-MatRetainedLibrary([string]$Install,$File) {
+    $record = Get-MatRetainedRecord $Install $File
+    if (!$record) { return $false }
+    if (Test-Path -LiteralPath $record -PathType Leaf) {
+        Assert-MatInventoryPath $record $Install
+        if ([IO.File]::ReadAllText($record) -ceq $File.path) { return $true }
+    }
+    $catalog = Join-Path $Install '.mat-releases/inno'
+    if (!(Test-Path -LiteralPath $catalog)) { return $false }
+    Assert-MatInventoryPath $catalog $Install
+    $pattern = if ($File.path -like '*sunshine-plugin-object-tap-*') { $File.sha256+'-*.pins' } else { '*-'+$File.sha256+'.pins' }
+    foreach ($pair in Get-ChildItem -LiteralPath $catalog -Filter $pattern -File) {
+        if ($pair.Name -cnotmatch '^[0-9a-f]{64}-[0-9a-f]{64}\.pins$') { continue }
+        Assert-MatInventoryPath $pair.FullName $Install
+        if ($pair.Length -eq 0) { return $true }
+    }
+    return $false
+}
+# These UTF-16 strings are linked into the Windows capture image by
+# runtime_hashes.cmake. Read the image as data, including for pre-inventory builds.
+function Get-MatCapturePins([string]$Image) {
+    $bytes = [IO.File]::ReadAllBytes($Image)
+    $text = [Text.Encoding]::Unicode.GetString($bytes)
+    if ($bytes.Length -gt 1) { $text += [char]0 + [Text.Encoding]::Unicode.GetString($bytes,1,$bytes.Length-1) }
+    $pins = @{}
+    foreach ($base in 'sunshine-plugin-object-tap','sunshine-sonic-mat-worker') {
+        $names = @([regex]::Matches($text,"($base-([a-f0-9]{16})\.dll)\x00") |
+            ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+        if ($names.Count -ne 1) { continue }
+        $prefix = $names[0].Substring($base.Length+1,16)
+        $hashes = @([regex]::Matches($text,"($prefix[a-f0-9]{48})\x00") |
+            ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+        if ($hashes.Count -eq 1) { $pins[$names[0]] = $hashes[0] }
+    }
+    return $pins
+}
+function Assert-MatTaskCaller($Task) {
+    $caller = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $user = [string]$Task.Principal.UserId
+    $taskSid = if ($user -match '^S-\d-') { $user }
+               elseif ($user) { ([Security.Principal.NTAccount]$user).Translate([Security.Principal.SecurityIdentifier]).Value }
+    if ([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0 -or $caller.Value -ne $taskSid) {
+        throw 'Run managed verification in the interactive session of the registered MAT task owner'
+    }
+}
+function Start-MatTaskInCurrentSession {
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $task = $scheduler.GetFolder('\').GetTask('Sunshine MAT PCM')
+    # TASK_RUN_USE_SESSION_ID | TASK_RUN_USER_SID. Bind both, including in RDP.
+    [void]$task.RunEx($null,12,[Diagnostics.Process]::GetCurrentProcess().SessionId,[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
 }
 # The service process launches sunshine.exe. Its own PID is not the MAT owner.
 function Get-MatHostIdentity([string]$InstallRoot) {
@@ -137,6 +261,20 @@ function Read-MatManager([string]$Path,$Applied) {
     if ($manager.applied_host_pid -eq $Applied.Id -and $manager.applied_host_created -eq $Applied.Created -and
         $manager.source -eq $Applied.Source) { return $manager }
 }
+function Wait-MatManagerImage([string]$StateFile,$Applied,[string]$Registered) {
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $manager = Read-MatManager $StateFile $Applied
+        if ($manager.manager_pid -and $manager.manager_created) {
+            $image = [Sunshine.MatManagerImage]::Read($manager.manager_pid,$manager.manager_created)
+            if ($image -eq $Registered) { return $image }
+        }
+        Start-Sleep -Milliseconds 200
+    } while ($wait.Elapsed.TotalSeconds -lt 5)
+    if (!$manager.manager_pid -or !$manager.manager_created) { throw 'Current MAT manager identity missing' }
+    if (!$image) { throw 'Current MAT manager PID and creation time do not identify a readable process' }
+    throw 'MAT manager running image differs from its task'
+}
 function Open-MatControlEvent([string]$Name,[Security.AccessControl.EventWaitHandleRights]$Rights) {
     try {
         if ($PSVersionTable.PSEdition -eq 'Core') { return [Threading.EventWaitHandleAcl]::OpenExisting($Name,$Rights) }
@@ -158,8 +296,10 @@ function Send-MatManagerRequest {
     } finally { $request.Dispose() }
 }
 function Wait-MatManager($Applied,[string]$State,[string]$StateFile) {
-    if ((Get-ScheduledTask -TaskName 'Sunshine MAT PCM' -TaskPath '\').State -ne 'Running') {
-        Start-ScheduledTask -TaskName 'Sunshine MAT PCM' -TaskPath '\'
+    $task = Get-ScheduledTask -TaskName 'Sunshine MAT PCM' -TaskPath '\'
+    if ($task.State -ne 'Running') {
+        Assert-MatTaskCaller $task
+        Start-MatTaskInCurrentSession
     }
     $requested = $false
     $deadline = [DateTime]::UtcNow.AddSeconds(30)

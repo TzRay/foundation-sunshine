@@ -94,8 +94,8 @@ const offSettingMenu = registerContext('setting', ({ id, el, T, cb }) => {
   const info = el?.querySelector?.('.m-info__btn')
   const spec = pinning ? pinSpecForSetting(id, { title: el?.querySelector?.('.m-item__title')?.textContent?.trim() || '', locale: String(uiLocale.value) }) : null
   return [
-    ...(info ? [{ id: 'what-is-this', label: T.whatIsThis, icon: 'help', run: () => setTimeout(() => { info.focus({ preventScroll: true }); showTip(info) }, 300) }] : []),
     ...(spec ? [{ id: 'pin-setting', label: pinning.isPinned(spec) ? T.unpin : T.pin, icon: 'keep', run: () => pinning.toggle(spec) }] : []),
+    ...(info ? [{ id: 'what-is-this', label: T.whatIsThis, icon: 'help', run: () => setTimeout(() => { info.focus({ preventScroll: true }); showTip(info) }, 300) }] : []),
     ...(config.value && id in config.value ? [{ id: 'restore-default', label: T.restoreDefault, icon: 'restart_alt', run: () => { delete config.value[id] } }] : []),
     { id: 'copy-setting-link', label: T.copySettingLink, icon: 'link', run: () => navigator.clipboard?.writeText(`${location.origin}${location.pathname}${settingsHash(entry.params)}`).then(() => cb.notice?.(T.copied)).catch(() => {}) },
     ...(cb.search ? [{ id: 'locate-in-search', label: T.locateInSearch, icon: 'search', run: () => cb.search(id) }] : []),
@@ -156,7 +156,13 @@ function goToValidation() {
 }
 
 // Land on the section and the setting of a search hit: find the row, scroll the pane that holds the page (not the document) and pulse it
-const landOn = (focus) => { if (focus) window.dispatchEvent(new CustomEvent('foundation-focus', { detail: { focus } })); if (focus) void jumpToRow({ selector: `.cfg-tab [data-cfg="${CSS.escape(focus)}"]` }) }
+const landOn = (focus) => {
+  if (!focus) return
+  window.dispatchEvent(new CustomEvent('foundation-focus', { detail: { focus } }))
+  void jumpToRow({ selector: `.cfg-tab [data-cfg="${CSS.escape(focus)}"]` })
+  // a target whose card mounts together with the sub page (the webhook sheet) is not listening yet at this first dispatch: say it again once the page is there
+  nextTick(() => nextTick(() => window.dispatchEvent(new CustomEvent('foundation-focus', { detail: { focus } }))))
+}
 
 const onHash = () => {
   const target = parseSettingsHash(window.location.hash)

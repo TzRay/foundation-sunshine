@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { NVENC_DEFAULTS } from '../config/configTabs.js'
 import { trackEvents } from '../config/telemetry.js'
 import { hostData, keepKey } from './hostData.js'
 import { apiFetch, apiJson } from '../utils/apiFetch.js'
@@ -36,6 +37,7 @@ const DEFAULT_TABS = [
       notify_pre_releases: 'disabled',
       pin_prompt: 'fullscreen',
       stop_on_last_video_session: 'disabled',
+      stop_and_terminate_on_last_video_session: 'disabled',
       launch_splash: 'enabled',
     },
   },
@@ -87,6 +89,8 @@ const DEFAULT_TABS = [
       vdd_vulkan_hdr_bridge: 'enabled',
       nvenc_vdd_force_vsync: 'disabled',
       display_device_prep: 'no_operation',
+      vdd_privacy_screen: 'disabled',
+      vdd_privacy_image: 'privacy-screen/sunrise.jpg',
       vdd_reuse: 'disabled',
       resolution_change: 'automatic',
       manual_resolution: '',
@@ -157,10 +161,10 @@ const DEFAULT_TABS = [
         id: 'nv',
         name: 'NVIDIA NVENC Encoder',
         options: {
-          nvenc_preset: 4,
+          nvenc_preset: NVENC_DEFAULTS.nvenc_preset,
           nvenc_frame_budget_guard: 'enabled',
           nvenc_twopass: 'quarter_res',
-          nvenc_spatial_aq: 'enabled',
+          nvenc_spatial_aq: NVENC_DEFAULTS.nvenc_spatial_aq,
           nvenc_vbv_increase: 0,
           nvenc_lookahead_depth: 0,
           nvenc_lookahead_level: 'disabled',
@@ -460,7 +464,9 @@ export function useConfig() {
     configData.fec_auto = normalizeEnabledDisabledValue(configData.fec_auto)
     configData.mat_live = normalizeEnabledDisabledValue(configData.mat_live)
     configData.nvenc_manage_driver_settings = normalizeEnabledDisabledValue(configData.nvenc_manage_driver_settings)
+    configData.nvenc_spatial_aq = normalizeEnabledDisabledValue(configData.nvenc_spatial_aq)
     configData.nvenc_vdd_force_vsync = normalizeEnabledDisabledValue(configData.nvenc_vdd_force_vsync)
+    configData.vdd_privacy_screen = normalizeEnabledDisabledValue(configData.vdd_privacy_screen)
     config.value = configData
 
     fillDefaultValues()
@@ -817,7 +823,13 @@ export function useConfig() {
     const original = snapshots.value.config
     const out = []
     for (const key of new Set([...Object.keys(current), ...Object.keys(original)])) {
-      if (!isEqual(current[key], original[key])) out.push({ key, before: original[key], after: current[key] })
+      // A field the host config never wrote is "not configured": the page's empty serialized
+      // list is the same as missing, so a fresh install does not show phantom edits for the
+      // fps/resolutions lists. Clearing a list the host has is still a real change.
+      const before = original[key]
+      const after = current[key]
+      if (before === undefined && (after === '[]' || after === '' || (Array.isArray(after) && after.length === 0))) continue
+      if (!isEqual(after, before)) out.push({ key, before, after })
     }
     return out
   }

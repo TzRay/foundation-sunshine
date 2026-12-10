@@ -6,6 +6,7 @@
 #include <utility>
 
 // local includes
+#include "artwork_display.h"
 #include "bounded_call.h"
 #include "parsed_config.h"
 #include "session.h"
@@ -15,7 +16,11 @@
 #include "src/platform/windows/display_device/session_listener.h"
 #include "src/platform/windows/display_device/windows_utils.h"
 #ifdef _WIN32
+  #include "src/file_handler.h"
+  #include "src/platform/windows/display_device/settings_topology.h"
+  #include "src/platform/windows/privacy_screen.h"
   #include "src/platform/windows/vulkan_hdr_bridge_session.h"
+  #include "src/stream.h"
 #endif
 #include "src/rtsp.h"
 #include "to_string.h"
@@ -146,6 +151,12 @@ namespace display_device {
     // 兜底：退出时如果 VDD 仍存在且 vdd_keep_enabled=false，直接销毁
     // 使用 nolog 版本，因为析构时 boost::log 可能已被销毁
     if (!config::video.vdd_keep_enabled) {
+#ifdef _WIN32
+      auto &session = session_t::get();
+      std::lock_guard lock { session.mutex };
+      // A locked console may still need its last active path at next startup.
+      if (session.pending_restore_ && session.settings.load_privacy_baseline()) return;
+#endif
       vdd_utils::destroy_vdd_monitor_nolog();
     }
   }
@@ -190,9 +201,9 @@ namespace display_device {
     current_use_vdd.reset();
     pending_vdd_.reset();
     // 恢复原始的 output_name，避免下一个会话使用已销毁的 VDD 设备 ID
-    if (!original_output_name.empty()) {
-      config::video.output_name = original_output_name;
-      original_output_name.clear();
+    if (original_output_name) {
+      config::video.output_name = *original_output_name;
+      original_output_name.reset();
       BOOST_LOG(debug) << "已恢复原始 output_name: " << config::video.output_name;
     }
   }
@@ -405,8 +416,26 @@ namespace display_device {
   session_t::configure_result_t
   session_t::configure_display(const config::video_t &config,
     const rtsp_stream::launch_session_t &session,
-    bool is_reconfigure) {
+    bool is_reconfigure, const display_intent_t *resolved_intent) {
     std::lock_guard lock { mutex };
+#ifdef _WIN32
+    if (privacy_.configured()) {
+      if (privacy_.acquire()) {
+        // Rebuilding a live VDD would expose an unprotected topology mid-session.
+        return { configure_result_t::result_e::privacy_screen_fail,
+          "The current stream owns the privacy screen.", "Disconnect before changing its display mode." };
+      }
+      restore_state_impl();
+    }
+    else if (pending_restore_ && settings.load_privacy_baseline()) {
+      restore_state_impl();
+    }
+    if (pending_restore_ && settings.load_privacy_baseline()) {
+      return { configure_result_t::result_e::privacy_screen_fail,
+        "Windows has not restored the previous physical display layout.",
+        "Unlock the host and reconnect after the original displays are available." };
+    }
+#endif
 
     // 恢复运行中的应用时可能换成另一个客户端。取消旧的延迟恢复任务，
     // 但在完成模式兼容性判断前保留当前 VDD；仅客户端身份变化不要求重建。
@@ -419,7 +448,8 @@ namespace display_device {
       }
     }
 
-    auto parsed_config = make_parsed_config(config, session, is_reconfigure);
+    const auto intent = resolved_intent ? *resolved_intent : resolve_display_intent(config, session);
+    auto parsed_config = make_parsed_config(config, session, is_reconfigure, intent);
     if (!parsed_config) {
       BOOST_LOG(error) << "Failed to parse configuration for the display device settings!";
       restore_state_impl(revert_reason_e::config_cleanup);
@@ -437,11 +467,30 @@ namespace display_device {
     const bool use_vdd = parsed_config->use_vdd.value_or(false);
     const bool should_prepare_vdd = use_vdd && !is_rdp_blocking_vdd;
     const bool is_system_rdp_vdd_session = should_prepare_vdd && is_running_as_system_user && rdp_session_active;
+#ifdef _WIN32
+    if (intent.privacy_artwork) {
+      parsed_config->device_id = select_artwork_display(enum_available_devices(), parsed_config->device_id);
+      if (parsed_config->device_id.empty()) {
+        return { configure_result_t::result_e::privacy_screen_fail,
+          "No physical display is available for the privacy artwork.",
+          "Connect a physical display or choose the exclusive virtual display mode." };
+      }
+    }
+    const bool exclusive_vdd_off = session.physical_screen_mode == physical_screen_mode_e::off;
+    const bool protect_topology = intent.privacy_artwork || exclusive_vdd_off;
+    if (protect_topology && (rdp_session_active || config.capture_target == "window" || settings.is_changing_settings_going_to_fail())) {
+      return { configure_result_t::result_e::privacy_screen_fail,
+        "The physical screen mode requires an accessible console desktop and monitor capture.",
+        "Unlock the host, select display capture, then reconnect." };
+    }
+#endif
     if (use_vdd && is_rdp_blocking_vdd) {
       BOOST_LOG(info) << "[Display] RDP环境：强制使用RDP虚拟显示器，跳过VDD准备";
     }
 
-    if (should_prepare_vdd || config.capture == "vdd") {
+    // A capture preference alone must not require a VDD for a physical target.
+    // Keep the hard prerequisite for sessions that actually prepare a VDD.
+    if (should_prepare_vdd) {
       const auto vdd_status = vdd_utils::get_vdd_status();
       if (!vdd_status.is_usable()) {
         const bool missing = !vdd_status.installed;
@@ -464,8 +513,17 @@ namespace display_device {
       parsed_config->vdd_prep == parsed_config_t::vdd_prep_e::display_off;
 
     // 在创建 VDD 可能使 Windows 自动激活显示器、Sunshine 应用目标布局之前保存拓扑。
-    boost::optional<active_topology_t> pre_saved_initial_topology = pending_vdd_.initial_topology;
     if (should_prepare_vdd) {
+#ifdef _WIN32
+      if (exclusive_vdd_off) {
+        if (!settings.save_privacy_baseline()) {
+          return { configure_result_t::result_e::privacy_screen_fail,
+            "The original monitor layout could not be saved.", "Check the active console displays and Sunshine settings folder." };
+        }
+        current_use_vdd = true;
+        current_vdd_prep = parsed_config->vdd_prep;
+      }
+#endif
       const bool vdd_already_exists = !display_device::find_device_by_friendlyname(ZAKO_NAME).empty();
       if (will_disable_physical_displays) {
         settings.capture_audio_sink();
@@ -482,8 +540,7 @@ namespace display_device {
       }
       else if (!is_system_rdp_vdd_session) {
         pending_vdd_.initial_topology = get_current_topology();
-        pre_saved_initial_topology = pending_vdd_.initial_topology;
-        BOOST_LOG(debug) << "Pre-saved initial topology before VDD creation: " << to_string(*pre_saved_initial_topology);
+        BOOST_LOG(debug) << "Pre-saved initial topology before VDD creation: " << to_string(*pending_vdd_.initial_topology);
       }
 
       boost::optional<device_info_map_t> captured_pre_vdd_devices;
@@ -510,10 +567,6 @@ namespace display_device {
             "Repair the virtual display driver in Sunshine settings, then try again."
         };
       }
-
-      // NVHTTP 的短间隔重试可能在 VDD 已创建后再次进入 configure_display。
-      // 在 settings_t 持久化状态或会话完成清理前，始终保留第一次创建前的快照。
-      pre_saved_initial_topology = pending_vdd_.initial_topology;
     }
 
     // 保存当前会话的配置模式（可能包含客户端的override）
@@ -536,13 +589,20 @@ namespace display_device {
     }
 
     const bool should_defer_display_settings = settings.is_changing_settings_going_to_fail();
+#ifdef _WIN32
+    if (protect_topology && should_defer_display_settings) {
+      restore_state_impl(revert_reason_e::config_cleanup);
+      return { configure_result_t::result_e::privacy_screen_fail,
+        "Windows display settings are unavailable.", "Unlock the console desktop and reconnect." };
+    }
+#endif
     if (should_defer_display_settings) {
       timer->setup_timer([this, config_copy = *parsed_config, client_name = session.client_name,
                            client_cert_uuid = session.client_cert_uuid,
                            enable_hdr = session.enable_hdr,
                            hdr_target_source = session.hdr_target_source,
                            hdr_capabilities = session.hdr_capabilities,
-                           pre_saved_initial_topology,
+                           initial_topology = pending_vdd_.initial_topology,
                            pre_vdd_devices = pending_vdd_.pre_vdd_devices,
                            should_prepare_vdd,
                            vulkan_hdr_bridge_requested]() {
@@ -589,7 +649,7 @@ namespace display_device {
           }
         }
 
-        if (!settings.apply_config(config_copy, retry_session, pre_saved_initial_topology, pre_vdd_devices)) {
+        if (!settings.apply_config(config_copy, retry_session, initial_topology, pre_vdd_devices)) {
           BOOST_LOG(warning) << "[Display Deferred Retry] Applying display settings failed; stopping retries while allowing the stream to continue";
           // WARNING! After call to the method below, this lambda function is no longer valid!
           // DO NOT access anything from the capture list!
@@ -644,11 +704,42 @@ namespace display_device {
       }
     }
 
-    const auto apply_result = settings.apply_config(*parsed_config, session, pre_saved_initial_topology, pending_vdd_.pre_vdd_devices);
+    auto apply_result = settings.apply_config(*parsed_config, session, pending_vdd_.initial_topology, pending_vdd_.pre_vdd_devices);
+#ifdef _WIN32
+    if (intent.privacy_artwork && apply_result.result == settings_t::apply_result_t::result_e::modes_fail &&
+        (parsed_config->resolution || parsed_config->refresh_rate)) {
+      // A monitor need not offer the client's mode. Cover it at its current mode instead of refusing the stream.
+      BOOST_LOG(warning) << "The physical display rejected the requested mode; keeping its current mode for the privacy artwork stream";
+      parsed_config->resolution.reset();
+      parsed_config->refresh_rate.reset();
+      apply_result = settings.apply_config(*parsed_config, session, pending_vdd_.initial_topology, pending_vdd_.pre_vdd_devices);
+    }
+#endif
     if (apply_result) {
+      auto result = make_apply_configure_result(apply_result);
       timer->setup_timer(nullptr);
       pending_vdd_.reset();
 #ifdef _WIN32
+      if (protect_topology) {
+        const auto mode = intent.privacy_artwork ? physical_screen_mode_e::artwork : physical_screen_mode_e::off;
+        if (mode == physical_screen_mode_e::off &&
+            get_current_topology() != active_topology_t { { parsed_config->device_id } }) {
+          restore_state_impl(revert_reason_e::config_cleanup);
+          return { configure_result_t::result_e::topology_fail,
+            "Windows did not confirm that only the virtual display is active.",
+            "Check the console display layout and reconnect." };
+        }
+        const auto &display_id = parsed_config->device_id;
+        std::string failure;
+        if (!display_id.empty()) result.privacy_lease = start_physical_screen_session(mode, display_id, config.vdd_privacy_image, failure);
+        if (!result.privacy_lease) {
+          restore_state_impl(revert_reason_e::config_cleanup);
+          return { configure_result_t::result_e::privacy_screen_fail,
+            display_id.empty() ? "No capture display was selected for physical screen mode." : std::move(failure), {} };
+        }
+        result.privacy_display_id = display_id;
+        privacy_display_id_ = display_id;
+      }
       if (vulkan_hdr_bridge_requested) {
         if (!platf::vulkan_hdr_bridge::enable_for_vdd_hdr_session()) {
           BOOST_LOG(warning) << "Vulkan HDR bridge validation or registration failed; continuing without the workaround";
@@ -658,7 +749,7 @@ namespace display_device {
         platf::vulkan_hdr_bridge::disable();
       }
 #endif
-      return make_apply_configure_result(apply_result);
+      return result;
     }
 
     auto configure_result = make_apply_configure_result(apply_result);
@@ -672,6 +763,79 @@ namespace display_device {
     restore_state_impl(revert_reason_e::config_cleanup);
     return configure_result;
   }
+
+#ifdef _WIN32
+  std::shared_ptr<std::atomic_bool>
+  session_t::start_physical_screen_session(physical_screen_mode_e mode, const std::string &device_id, const std::string &image, std::string &failure) {
+    // Tickets can expire under the RTSP registry lock. Restore off the releasing thread.
+    auto lease = privacy_.begin(mode, [this](auto generation) {
+      task_pool.push([this, generation]() {
+        std::lock_guard lock { mutex };
+        if (privacy_.owns(generation)) restore_state_impl();
+      });
+    });
+    if (mode == physical_screen_mode_e::off) {
+      return lease;
+    }
+    const auto on_failure = [this, generation = privacy_.generation(), weak = std::weak_ptr(lease)]() {
+      auto live = weak.lock();
+      if (!live || !live->exchange(false)) return;
+      // A stale ANNOUNCE cannot start after this point. Keep the covers up until the active
+      // streams have stopped; a queued callback cannot dismantle a subsequent session.
+      BOOST_LOG(error) << "Physical privacy screen lost coverage; ending the protected stream";
+      terminate_privacy_streams(generation, revert_reason_e::stream_ended);
+    };
+
+    const auto path = file_handler::path_from_utf8(SUNSHINE_ASSETS_DIR) / file_handler::path_from_utf8(image);
+    if (auto started = platf::privacy_screen::start(device_id, path, on_failure); !started) {
+      failure = std::move(started.error());
+      BOOST_LOG(warning) << failure;
+      privacy_.revoke();
+      return {};
+    }
+    return lease;
+  }
+
+  void
+  session_t::terminate_privacy_streams(std::uint64_t generation, revert_reason_e reason) {
+    rtsp_stream::terminate_sessions_async_if(stream::session::stop_reason_e::host_terminate,
+      [this, generation]() {
+        std::lock_guard lock { mutex };
+        return privacy_.owns(generation);
+      },
+      [this, generation, reason](bool terminated) {
+        std::lock_guard lock { mutex };
+        if (!terminated || !privacy_.owns(generation)) return;
+        restore_state_impl(reason);
+      });
+  }
+
+  void
+  session_t::stop_privacy_screen() {
+    if (!privacy_.configured()) return;
+    privacy_.revoke();
+    platf::privacy_screen::stop();
+  }
+
+  bool
+  session_t::bind_privacy_screen(rtsp_stream::launch_session_t &session) {
+    std::lock_guard lock { mutex };
+    if (!privacy_.configured()) {
+      // A stream without a lease may be sharing the host's ordinary desktop.
+      // An explicit choice must establish (or join) a verified protected capture.
+      if (session.privacy_lease || session.physical_screen_mode != physical_screen_mode_e::follow_host) return false;
+      return !resolve_display_intent(config::video, session).privacy_artwork;
+    }
+    if (!privacy_.allows(session.physical_screen_mode)) return false;
+    auto lease = privacy_.acquire();
+    if (!lease || !lease->load() || (session.privacy_lease && session.privacy_lease != lease)) return false;
+    session.privacy_lease = std::move(lease);
+    session.use_vdd = privacy_.mode() == physical_screen_mode_e::off;
+    session.env["SUNSHINE_CLIENT_USE_VDD"] = session.use_vdd ? "true" : "false";
+    session.env["SUNSHINE_CLIENT_DISPLAY_NAME"] = privacy_display_id_;
+    return true;
+  }
+#endif
 
   bool
   session_t::create_vdd_monitor(const std::string &client_name) {
@@ -797,28 +961,39 @@ namespace display_device {
     // Reuse requires the same driver identity and HDR capabilities. The shared
     // identity stays constant across clients; changing shared/dedicated mode
     // must rebuild even when the client and brightness remain the same.
-    if (!device_zako.empty() && (identity_changed || hdr_capabilities_changed)) {
-      BOOST_LOG(info) << "Rebuilding VDD to refresh session identity or HDR luminance capabilities"
-                      << " (identity: " << current_vdd_identifier << " -> " << vdd_identifier
-                      << ", HDR capabilities changed: " << hdr_capabilities_changed << ")";
-      const auto old_vdd_id = device_zako;
-      destroy_vdd_monitor();
-      device_zako.clear();
-      rebuild_old_vdd_id = old_vdd_id;
-
-      if (!config::video.vdd_keep_enabled) {
-        BOOST_LOG(debug) << "从initial拓扑中移除VDD: " << old_vdd_id;
-        settings.remove_vdd_from_initial_topology(old_vdd_id);
+    const bool rebuild_identity = !device_zako.empty() && (identity_changed || hdr_capabilities_changed);
+    if (rebuild_identity && config::video.vdd_keep_enabled && (!config.resolution || !config.refresh_rate)) {
+      // A replacement monitor gets a new Windows mode. Preserve each unspecified
+      // component of the active desktop before publishing modes or removing it.
+      const auto topology = get_current_topology();
+      if (topology.empty()) return vdd_stage_result_e::modes_failed;
+      if (get_device_ids_from_topology(topology).contains(device_zako)) {
+        const auto modes = get_current_display_modes({ device_zako });
+        const auto old = modes.find(device_zako);
+        if (old == modes.end()) return vdd_stage_result_e::modes_failed;
+        if (!config.resolution) config.resolution = old->second.resolution;
+        if (!config.refresh_rate) config.refresh_rate = old->second.refresh_rate;
+        BOOST_LOG(info) << "Using " << to_string(*config.resolution) << "@" << to_string(*config.refresh_rate)
+                        << " for the rebuilt persistent VDD";
       }
+    }
 
-      std::this_thread::sleep_for(500ms);
+    // SETMODES can also require a monitor replacement. Read the absolute
+    // percentage while the old source is active, before publishing new modes.
+    boost::optional<int> previous_scale;
+    if (config::video.vdd_keep_enabled && !device_zako.empty() &&
+        (rebuild_identity || (config.resolution && config.refresh_rate))) {
+      if (const auto scale = w_utils::get_display_scale_info({}, device_zako)) {
+        previous_scale = scale->current_scale_percent;
+      }
     }
 
     std::string mode_rebuild_old_vdd_id;
     // Update VDD resolution configuration
     if (auto vdd_settings = vdd_utils::prepare_vdd_settings(config);
       config.resolution && config.refresh_rate) {
-      const auto mode_update = update_vdd_resolution(config, vdd_settings, device_zako);
+      // Publish before removing the old monitor so a rejected mode leaves it available.
+      const auto mode_update = update_vdd_resolution(config, vdd_settings, rebuild_identity ? std::string {} : device_zako);
       if (mode_update == vdd_mode_update_e::failed) {
         return vdd_stage_result_e::modes_failed;
       }
@@ -837,6 +1012,23 @@ namespace display_device {
         }
         device_zako.clear();
       }
+    }
+
+    if (rebuild_identity) {
+      BOOST_LOG(info) << "Rebuilding VDD to refresh session identity or HDR luminance capabilities"
+                      << " (identity: " << current_vdd_identifier << " -> " << vdd_identifier
+                      << ", HDR capabilities changed: " << hdr_capabilities_changed << ")";
+      const auto old_vdd_id = device_zako;
+      if (!destroy_vdd_monitor()) return vdd_stage_result_e::create_failed;
+      device_zako.clear();
+      rebuild_old_vdd_id = old_vdd_id;
+
+      if (!config::video.vdd_keep_enabled) {
+        BOOST_LOG(debug) << "从initial拓扑中移除VDD: " << old_vdd_id;
+        settings.remove_vdd_from_initial_topology(old_vdd_id);
+      }
+
+      std::this_thread::sleep_for(500ms);
     }
 
     // Create VDD device if not present
@@ -887,6 +1079,10 @@ namespace display_device {
       return vdd_stage_result_e::create_failed;
     }
 
+    if (rebuild_identity || !mode_rebuild_old_vdd_id.empty()) {
+      config.inherited_vdd_scale_percent = previous_scale;
+    }
+
     if (!mode_rebuild_old_vdd_id.empty() && mode_rebuild_old_vdd_id != device_zako) {
       BOOST_LOG(info) << "Replacing VDD ID after mode-list rebuild: "
                       << mode_rebuild_old_vdd_id << " -> " << device_zako;
@@ -899,9 +1095,9 @@ namespace display_device {
       settings.replace_vdd_id(rebuild_old_vdd_id, device_zako);
     }
 
-    if (original_output_name.empty()) {
+    if (!original_output_name) {
       original_output_name = config::video.output_name;
-      BOOST_LOG(debug) << "保存原始 output_name: " << original_output_name;
+      BOOST_LOG(debug) << "保存原始 output_name: " << *original_output_name;
     }
 
     // Update configuration and state
@@ -917,10 +1113,22 @@ namespace display_device {
   }
 
   void
-  session_t::restore_state() {
+  session_t::restore_state(bool shutting_down) {
     std::lock_guard lock { mutex };
+#ifdef _WIN32
+    // A failed parallel launch or a departing client does not own another ticket's covers.
+    if (!shutting_down && privacy_.acquire()) return;
+#endif
     restore_state_impl();
   }
+
+#ifdef _WIN32
+  void
+  session_t::revoke_privacy_tickets() {
+    std::lock_guard lock { mutex };
+    if (auto lease = privacy_.acquire()) lease->store(false);
+  }
+#endif
 
   session_t::vdd_context_t
   session_t::vdd_context() {
@@ -932,6 +1140,20 @@ namespace display_device {
   void
   session_t::reset_persistence() {
     std::lock_guard lock { mutex };
+#ifdef _WIN32
+    // The live stream still owns this layout; dropping its restore baseline would strand it.
+    if (privacy_.configured()) {
+      if (auto lease = privacy_.acquire()) lease->store(false);
+      terminate_privacy_streams(privacy_.generation(), revert_reason_e::persistence_reset);
+      return;
+    }
+    // A previous session may still be waiting for Windows to accept the saved layout.
+    // The restore path removes that baseline only after a successful revert.
+    if (settings.load_privacy_baseline()) {
+      restore_state_impl(revert_reason_e::persistence_reset);
+      return;
+    }
+#endif
     settings.reset_persistence();
     stop_timer_and_clear_vdd_state();
     current_vdd_client_id.clear();
@@ -940,14 +1162,42 @@ namespace display_device {
   void
   session_t::restore_state_impl(revert_reason_e reason) {
 #ifdef _WIN32
+    stop_privacy_screen();
     // Stop exposing the implicit layer before changing HDR state or removing
     // the VDD. The layer itself is pass-through, but registration must remain
     // scoped to the stream that requested HDR on a Zako display.
     platf::vulkan_hdr_bridge::disable();
+    if (settings.load_privacy_baseline()) {
+      // During exclusive capture the VDD can be the only active Windows path.
+      // Removing it first can leave CCD with no active source from which to restore.
+      const auto revert = [this, reason]() {
+        if (settings.is_changing_settings_going_to_fail() || !settings.revert_settings(reason, true)) return false;
+        if (!config::video.vdd_keep_enabled) {
+          const auto vdd = find_device_by_friendlyname(ZAKO_NAME);
+          const auto active = get_device_ids_from_topology(get_current_topology());
+          if (!vdd.empty() && !active.empty() && !active.contains(vdd)) destroy_vdd_monitor();
+        }
+        return true;
+      };
+      if (revert()) {
+        stop_timer_and_clear_vdd_state();
+      }
+      else {
+        pending_restore_ = true;
+        timer->setup_timer([this, revert]() {
+          if (!pending_restore_) return true;
+          if (!revert()) return false;
+          pending_restore_ = false;
+          clear_vdd_state();
+          return true;
+        });
+      }
+      return;
+    }
 #endif
-    // 统一的VDD清理逻辑（在恢复拓扑之前执行，不需要CCD API，锁屏时也可以执行）
-    const auto vdd_id = display_device::find_device_by_friendlyname(ZAKO_NAME);
 
+    // 普通显示配置保留原有 VDD 清理流程。
+    const auto vdd_id = display_device::find_device_by_friendlyname(ZAKO_NAME);
     // 常驻模式：只影响 VDD 是否销毁，不影响拓扑恢复
     const bool is_keep_enabled = config::video.vdd_keep_enabled;
 
@@ -1032,9 +1282,10 @@ namespace display_device {
         should_destroy = true;
       }
 
-      // 无头主机保护：如果销毁后会变成无头（VDD 是唯一显示设备），跳过销毁
-      // 这避免了无意义的销毁+重建循环（device ID 变化导致 persistent_data 失效）
-      if (should_destroy) {
+      // 无头主机保护：仅在无头模式开启（vdd_headless_create_enabled）时生效，
+      // 如果销毁后会变成无头（VDD 是唯一显示设备），跳过销毁，
+      // 避免无意义的销毁+重建循环（device ID 变化导致 persistent_data 失效）。
+      if (should_destroy && config::video.vdd_headless_create_enabled) {
         auto devices = display_device::enum_available_devices();
         bool only_vdd = (devices.size() == 1 && devices.count(vdd_id));
         if (only_vdd || devices.empty()) {
@@ -1062,9 +1313,7 @@ namespace display_device {
     BOOST_LOG(debug) << "Checking if reverting settings will fail: " << settings_will_fail;
 
     // VDD生命周期已在上面的逻辑中决定（销毁或保留），通知revert_settings不要再处理VDD销毁
-    const bool vdd_already_handled = true;
-
-    if (!settings_will_fail && settings.revert_settings(reason, vdd_already_handled)) {
+    if (!settings_will_fail && settings.revert_settings(reason, true)) {
       stop_timer_and_clear_vdd_state();
     }
     else {
@@ -1076,67 +1325,42 @@ namespace display_device {
 
       // 添加恢复任务（自动处理锁屏检查和立即执行）
       SessionEventListener::add_unlock_task([this, reason]() {
-        // 快速检查是否还需要恢复（最小化锁持有时间）
-        {
-          std::lock_guard lock { mutex };
-          if (!pending_restore_) {
-            BOOST_LOG(info) << "恢复操作已取消，跳过";
-            return;
-          }
-        }
-
-        // 在锁外执行CCD检查和恢复操作（避免阻塞托盘等其他操作）
-        if (settings.is_changing_settings_going_to_fail()) {
-          BOOST_LOG(warning) << "CCD API仍不可用，启动轮询机制";
-          std::lock_guard lock { mutex };
-          this->start_polling_restore(reason);
+        // Serialize the restore itself with configure_display. A successful unlock
+        // check must not let an old callback undo the next client's covered layout.
+        std::lock_guard lock { mutex };
+        if (!pending_restore_) {
+          BOOST_LOG(info) << "恢复操作已取消，跳过";
           return;
         }
 
-        // 执行恢复
-        auto result = settings.revert_settings(reason, true);
-        BOOST_LOG(info) << "恢复显示设置" << (result ? "成功" : "失败");
-
-        // 恢复完成后清除标志和状态
-        {
-          std::lock_guard lock { mutex };
-          pending_restore_ = false;
+        if (!settings.is_changing_settings_going_to_fail() && settings.revert_settings(reason, true)) {
           stop_timer_and_clear_vdd_state();
+          return;
         }
+
+        BOOST_LOG(warning) << "解锁后显示设置尚未恢复，稍后重试";
+        start_polling_restore(reason);
       });
     }
   }
 
   void
   session_t::start_polling_restore(revert_reason_e reason) {
-    polling_retry_count_.store(0, boost::memory_order_relaxed);  // 重置计数器
-    const int max_retries = 20;
+    timer->setup_timer([this, reason, attempts_left = 20]() mutable {
+      if (!pending_restore_) return true;
 
-    timer->setup_timer([this, reason]() {
-      // 检查是否还需要恢复
-      if (!pending_restore_) {
-        BOOST_LOG(debug) << "恢复操作已取消，跳过";
+      if (!settings.is_changing_settings_going_to_fail() && settings.revert_settings(reason, true)) {
+        pending_restore_ = false;
+        clear_vdd_state();
         return true;
       }
 
-      if (settings.is_changing_settings_going_to_fail()) {
-        const int current_count = polling_retry_count_.fetch_add(1, boost::memory_order_relaxed) + 1;
-        if (current_count >= max_retries) {
-          BOOST_LOG(warning) << "已达到最大重试次数，停止尝试恢复显示设置";
-          pending_restore_ = false;
-          clear_vdd_state();
-          return true;
-        }
-        BOOST_LOG(warning) << "Timer: 仍在等待CCD恢复... (Count: " << current_count << "/" << max_retries << ")";
-        return false;
+      if (--attempts_left == 0) {
+        // Stop polling, but keep the pending layout for the next restore or reconfiguration.
+        BOOST_LOG(warning) << "显示恢复重试已达上限，保留待恢复状态";
+        return true;
       }
-
-      // VDD生命周期已由restore_state_impl决定，跳过revert_settings中的VDD销毁
-      auto result = settings.revert_settings(reason, true);
-      BOOST_LOG(info) << "轮询恢复显示设置" << (result ? "成功" : "失败") << "，不再重试";
-      pending_restore_ = false;
-      clear_vdd_state();
-      return true;
+      return false;
     });
   }
 

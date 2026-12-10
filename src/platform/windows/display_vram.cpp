@@ -438,10 +438,6 @@ namespace platf::dxgi {
 
         // Poll the previous analysis result before taking the capture mutex.
         read_hdr_analysis_results();
-        if (hdr_luminance_stats_out.valid && !runtime_status.scene_metadata_active) {
-          runtime_status.scene_metadata_active = true;
-          ::video::update_hdr_pipeline_status(runtime_status_id, runtime_status);
-        }
 
         // Acquire encoder mutex to synchronize with capture code. Normal
         // Sunshine-owned images use key 0; borrowed VDD slots cycle on key 2
@@ -872,33 +868,50 @@ namespace platf::dxgi {
       nr_signal.reset();
       hdr_luminance_stats_out = {};
       hdr_analysis_pending = false;
+      hdr_analysis_flushed = false;
       hdr_analysis_frame_index = 0;
       hdr_analysis_sample_sequence = 0;
 
-      // init() builds the analyzer from the pixel format alone, because the
-      // client's colorspace and codec are not known yet at device creation. Both
-      // decide whether any dynamic metadata format can actually be carried, so
-      // that verdict has to be reached here, before init_compute_path() picks a
-      // conversion path based on whether analysis is running.
-      //
-      // Two independent gates, and analysis is worth running only where they
-      // overlap. The stream decides what may describe the content: HLG over AV1
-      // allows nothing, because HDR10+ is PQ-only and HDR Vivid has no AV1
-      // carriage. The encoder decides what can be written: encoders driven through
-      // avcodec never emit HDR Vivid (see the AV_FRAME_DATA_DYNAMIC_HDR_VIVID
-      // comment in video.cpp), so HLG leaves them nothing either, even on HEVC.
-      // (H.264 never reaches this at all — encoder.h264[DYNAMIC_RANGE] is false
-      // unconditionally, so an HDR colorspace is impossible there.)
-      const auto stream_formats = ::video::hdr_metadata::formats_for(colorspace, video_format);
+      // Allocate the analyzer only after the selected metadata has a writer
+      // for this output. Conversion setup below uses the resulting analysis state.
+      const auto stream_formats = ::video::hdr_metadata::negotiated_formats_for(
+        colorspace,
+        video_format,
+        negotiated_dynamic_hdr_format,
+        negotiated_dynamic_hdr_additional_payloads);
       hdr_metadata_formats = stream_formats.intersect(encoder_metadata_formats);
-      hdr_analysis_enabled = hdr_analysis_ready && hdr_metadata_formats.any();
-      if (hdr_analysis_ready && !hdr_metadata_formats.any()) {
-        // Which side vetoed it, so the Web UI can tell "this codec cannot carry it"
-        // apart from "this encoder cannot write it".
-        hdr_analysis_failure_reason = stream_formats.any() ? "encoder_unsupported" : "format_unsupported";
-        BOOST_LOG(is_probe ? debug : info)
-          << "HDR luminance analysis disabled: no dynamic metadata format is both allowed by this "
-             "transfer function and codec, and writable by this encoder";
+      const auto selected_format = static_cast<hdr::dynamic_hdr_format_e>(negotiated_dynamic_hdr_format);
+      const bool dolby_vision_matches_output =
+        (selected_format == hdr::dynamic_hdr_format_e::dolby_vision_profile_81 && ::video::colorspace_is_pq(colorspace)) ||
+        (selected_format == hdr::dynamic_hdr_format_e::dolby_vision_profile_84 && ::video::colorspace_is_hlg(colorspace));
+      const bool dolby_vision_analysis = encoder_supports_dolby_vision && dolby_vision_matches_output;
+      hdr_analysis_enabled = false;
+      hdr_analysis_failure_reason.clear();
+      if (config::video.hdr_luminance_analysis != "off" && ::video::colorspace_is_hdr(colorspace)) {
+        const bool hdr_surface =
+          format == DXGI_FORMAT_P010 || format == DXGI_FORMAT_Y410 || format == DXGI_FORMAT_R16_UINT;
+        if (selected_format == hdr::dynamic_hdr_format_e::none) {
+          hdr_analysis_failure_reason = "not_negotiated";
+          BOOST_LOG(is_probe ? debug : info) << "HDR luminance analysis skipped: no dynamic HDR format negotiated";
+        }
+        else if (!hdr_surface || (!hdr_metadata_formats.any() && !dolby_vision_analysis)) {
+          const bool writer_missing = hdr_surface && (stream_formats.any() || dolby_vision_matches_output);
+          hdr_analysis_failure_reason = writer_missing ? "encoder_unsupported" : "format_unsupported";
+          BOOST_LOG(is_probe ? debug : info)
+            << "HDR luminance analysis skipped: no negotiated dynamic metadata can be written for this output";
+        }
+        else {
+          if (!hdr_analysis_init_result.has_value()) {
+            hdr_analysis_init_result = init_hdr_luminance_analyzer() == 0;
+            if (!*hdr_analysis_init_result) {
+              BOOST_LOG(warning) << "HDR luminance analyzer init failed, dynamic metadata will use defaults";
+            }
+          }
+          hdr_analysis_enabled = *hdr_analysis_init_result;
+          if (!hdr_analysis_enabled) {
+            hdr_analysis_failure_reason = "analysis_setup_failed";
+          }
+        }
       }
 
       // The underlying frame pool owns the texture, so we must reference it for ourselves
@@ -1243,8 +1256,12 @@ namespace platf::dxgi {
       adapter_t::pointer adapter_p,
       pix_fmt_e pix_fmt,
       ::video::hdr_metadata::formats_t supported_formats,
-      const ::video::config_t &config) {
+      const ::video::config_t &config,
+      bool supports_dolby_vision = false) {
       encoder_metadata_formats = supported_formats;
+      encoder_supports_dolby_vision = supports_dolby_vision;
+      negotiated_dynamic_hdr_format = config.dynamic_hdr_format;
+      negotiated_dynamic_hdr_additional_payloads = config.dynamic_hdr_additional_payloads;
       switch (pix_fmt) {
         case pix_fmt_e::nv12:
           format = DXGI_FORMAT_NV12;
@@ -1422,25 +1439,6 @@ namespace platf::dxgi {
       ID3D11SamplerState *samplers[] = { sampler_linear.get(), sampler_point.get() };
       device_ctx->PSSetSamplers(0, 2, samplers);
       device_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
-      // Initialize HDR luminance analyzer for HDR formats (P010, Y410, R16_UINT)
-      // The analyzer is optional — if it fails, HDR will still work with static metadata only
-      hdr_analysis_failure_reason.clear();
-      const bool hdr_format =
-        format == DXGI_FORMAT_P010 || format == DXGI_FORMAT_Y410 || format == DXGI_FORMAT_R16_UINT;
-      if (hdr_format && config::video.hdr_luminance_analysis != "off") {
-        if (!encoder_metadata_formats.any()) {
-          hdr_analysis_failure_reason = "encoder_unsupported";
-          // Without this the analyzer simply never appears in the log, which reads
-          // exactly like a working setup that produces no metadata.
-          BOOST_LOG(info) << "HDR luminance analysis requested but this encode device does not "
-                             "carry dynamic metadata; static metadata only";
-        }
-        else if (init_hdr_luminance_analyzer() != 0) {
-          hdr_analysis_failure_reason = "analysis_setup_failed";
-          BOOST_LOG(warning) << "HDR luminance analyzer init failed, dynamic metadata will use defaults";
-        }
-      }
 
       return 0;
     }
@@ -2079,7 +2077,8 @@ namespace platf::dxgi {
     uint64_t hdr_analysis_frame_index = 0; // Used to downsample analysis frequency
     uint64_t hdr_analysis_sample_sequence = 0; // Counts completed, independent GPU samples
     bool hdr_analysis_pending = false;     // Prevents overwriting a readback the GPU has not completed
-    bool hdr_analysis_ready = false;       // Whether the analyzer's GPU resources were created
+    bool hdr_analysis_flushed = false;  // Startup polling explicitly submits each pending sample at most once
+    std::optional<bool> hdr_analysis_init_result;  // Analyzer setup result for this device
     bool hdr_analysis_enabled = false;     // Whether analysis runs: resources exist and the stream can carry metadata
     ::video::hdr_metadata::formats_t hdr_metadata_formats;  // Dynamic metadata formats this stream may carry
     bool hdr_analysis_snapshot_enabled = false; // P010 converter fills the private analysis texture
@@ -2119,6 +2118,9 @@ namespace platf::dxgi {
     // of what the stream would allow. Set at init(); intersected with the stream's
     // own verdict in init_output().
     ::video::hdr_metadata::formats_t encoder_metadata_formats { .hdr10plus = true, .vivid = true };
+    bool encoder_supports_dolby_vision = false;
+    int negotiated_dynamic_hdr_format = 0;
+    std::uint32_t negotiated_dynamic_hdr_additional_payloads = 0;
 
     // Must match HLSL GroupResult layout exactly
     static constexpr uint32_t HISTOGRAM_BINS = 256;
@@ -2351,9 +2353,6 @@ namespace platf::dxgi {
         return -1;
       }
 
-      // Resources exist; whether they get used is init_output()'s call, once the
-      // colorspace and codec are known.
-      hdr_analysis_ready = true;
       BOOST_LOG(info) << "HDR luminance analyzer initialized (two-pass): " << width << "x" << height
                       << ", analysis " << hdr_analysis_width << "x" << hdr_analysis_height
                       << ", " << hdr_num_groups << " groups (" << groups_x << "x" << groups_y << ")"
@@ -2580,6 +2579,7 @@ namespace platf::dxgi {
 
       device_ctx->CopyResource(hdr_staging_buf.get(), hdr_final_result_buf.get());
       hdr_analysis_pending = true;
+      hdr_analysis_flushed = false;
     }
 
     /**
@@ -2588,9 +2588,16 @@ namespace platf::dxgi {
      * and computes PQ-domain percentiles from the histogram.
      */
     void
-    read_hdr_analysis_results() {
+    read_hdr_analysis_results(bool submit_pending = false) {
       if (!hdr_analysis_pending) {
         return;
+      }
+      if (submit_pending && !hdr_analysis_flushed) {
+        // Startup can hold encoding with no further capture/convert calls to
+        // submit this analysis. Flush submits commands without waiting for GPU
+        // completion; Map below remains non-blocking on every poll.
+        device_ctx->Flush();
+        hdr_analysis_flushed = true;
       }
       D3D11_MAPPED_SUBRESOURCE mapped = {};
       HRESULT status = device_ctx->Map(
@@ -2698,6 +2705,10 @@ namespace platf::dxgi {
 
       device_ctx->Unmap(hdr_staging_buf.get(), 0);
       hdr_analysis_pending = false;
+      if (hdr_luminance_stats_out.valid && !runtime_status.scene_metadata_active) {
+        runtime_status.scene_metadata_active = true;
+        ::video::update_hdr_pipeline_status(runtime_status_id, runtime_status);
+      }
     }
 
     // ===== Compute-shader RGB->P010 fast path (Phase 1) =====
@@ -3233,7 +3244,7 @@ namespace platf::dxgi {
 
       const bool dynamic_metadata = config.dynamic_hdr_format != 0;
       if (base_.init(display, display->adapter.get(), pixel_format,
-            { .hdr10plus = dynamic_metadata, .vivid = dynamic_metadata }, config) != 0) {
+            { .hdr10plus = true, .vivid = true }, config, true) != 0) {
         return false;
       }
 
@@ -3515,7 +3526,7 @@ namespace platf::dxgi {
     bool
     init_device(std::shared_ptr<platf::display_t> display, adapter_t::pointer adapter_p, pix_fmt_e pix_fmt, const ::video::config_t &config) {
       // The native NVENC path hand-writes both T.35 payloads (nvenc_base.cpp).
-      if (base.init(display, adapter_p, pix_fmt, { .hdr10plus = true, .vivid = true }, config)) return false;
+      if (base.init(display, adapter_p, pix_fmt, { .hdr10plus = true, .vivid = true }, config, true)) return false;
 
       auto factory = nvenc::nvenc_dynamic_factory::get();
       if (!factory) return false;
@@ -3565,6 +3576,13 @@ namespace platf::dxgi {
       return result;
     }
 
+    bool
+    collect_hdr_luminance_stats() override {
+      base.read_hdr_analysis_results(true);
+      hdr_luminance_stats = base.hdr_luminance_stats_out;
+      return hdr_luminance_stats.valid;
+    }
+
     std::shared_ptr<safe::signal_t>
     nr_change_event() override {
       return base.nr_change_event();
@@ -3594,7 +3612,7 @@ namespace platf::dxgi {
       // the luminance analyzer that feeds it has to be switched on here. This was off
       // while AMF could only carry static metadata, and running the analyzer then
       // would have burned GPU time for nothing.
-      if (base.init(display, adapter_p, pix_fmt, { .hdr10plus = true, .vivid = true }, config)) return false;
+      if (base.init(display, adapter_p, pix_fmt, { .hdr10plus = true, .vivid = true }, config, true)) return false;
 
       amf_d3d = ::amf::create_amf_d3d11(base.device.get());
       if (!amf_d3d) return false;
@@ -3694,6 +3712,13 @@ namespace platf::dxgi {
       int result = base.convert(img_base);
       hdr_luminance_stats = base.hdr_luminance_stats_out;
       return result;
+    }
+
+    bool
+    collect_hdr_luminance_stats() override {
+      base.read_hdr_analysis_results(true);
+      hdr_luminance_stats = base.hdr_luminance_stats_out;
+      return hdr_luminance_stats.valid;
     }
 
     std::shared_ptr<safe::signal_t>

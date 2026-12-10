@@ -248,3 +248,255 @@ $fixture.ranPipeCheck=$true
     if (Test-Path -LiteralPath $pending) { throw 'Successful recovery left a pending transaction' }
 }
 Write-Host 'PASS registration preflight, enabled idle manager, denied publication retry, stopped component update and durable rollback drain'
+
+& {
+    # Use the current PowerShell process as the benign, resolvable manager image.
+    . "$src/mat-service.ps1"
+    $here = [Diagnostics.Process]::GetCurrentProcess()
+    $applied = @{Id=51;Created=52;Source='bed'}
+    $path = Join-Path $root 'identity-read.json'
+    $record = @{applied_host_pid=51;applied_host_created=52;source='bed';manager_pid=$PID;manager_created=$here.StartTime.ToFileTimeUtc()}
+    [IO.File]::WriteAllText($path,($record | ConvertTo-Json))
+    $held = [IO.File]::Open($path,'Open','Read','None')
+    try {
+        # Release the actual exclusive handle only after observing one failed production read.
+        $read = ${function:Read-MatManager}
+        function Read-MatManager($Path,$Applied) {
+            $current = & $read $Path $Applied
+            if (!$current -and $held.CanRead) { $held.Dispose() }
+            return $current
+        }
+        if ((Wait-MatManagerImage $path $applied $here.MainModule.FileName) -ne $here.MainModule.FileName -or $held.CanRead) {
+            throw 'The online identity recheck did not recover from a sharing violation'
+        }
+    } finally { $held.Dispose() }
+    foreach ($case in 'missing','wrong-created','wrong-pid') {
+        if ($case -eq 'missing') { [IO.File]::Delete($path) }
+        else {
+            if ($case -eq 'wrong-created') { $record.manager_created++ }
+            else { $record.manager_created=$here.StartTime.ToFileTimeUtc(); $record.manager_pid=[uint32]::MaxValue }
+            [IO.File]::WriteAllText($path,($record | ConvertTo-Json))
+        }
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        Require-Failure { Wait-MatManagerImage $path $applied $here.MainModule.FileName } $case
+        if ($timer.Elapsed.TotalSeconds -lt 5 -or $timer.Elapsed.TotalSeconds -gt 7) { throw "Unbounded or premature identity timeout: $case" }
+    }
+}
+Write-Host 'PASS manager image after NTFS sharing violation, permanent absence, wrong PID and wrong process lifetime'
+
+& {
+    . "$src/mat-service.ps1"
+    $callerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $callerSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    Require-Failure { Assert-MatTaskCaller @{Principal=@{UserId='S-1-0-0'}} } 'another interactive account'
+    $call = @{}
+    $registered = [pscustomobject]@{}
+    $registered | Add-Member ScriptMethod RunEx { param($ArgsValue,$Flags,$Session,$User) $call.flags=$Flags; $call.session=$Session; $call.user=$User }
+    $folder = [pscustomobject]@{}
+    $folder | Add-Member ScriptMethod GetTask { param($Name) if ($Name -ne 'Sunshine MAT PCM') { throw 'Unknown fake task' }; return $registered }
+    $scheduler = [pscustomobject]@{}
+    $scheduler | Add-Member ScriptMethod Connect { }
+    $scheduler | Add-Member ScriptMethod GetFolder { param($Name) if ($Name -ne '\') { throw 'Unknown fake task folder' }; return $folder }
+    function New-Object($ComObject) { if ($ComObject -ne 'Schedule.Service') { throw 'Unknown COM stub' }; return $scheduler }
+    $sameUser = @{Principal=@{UserId=$callerSid}}
+    if ($callerSession -eq 0) { Require-Failure { Assert-MatTaskCaller $sameUser } 'noninteractive session' }
+    else { Assert-MatTaskCaller $sameUser }
+    Start-MatTaskInCurrentSession
+    if ($call.flags -ne 12 -or $call.session -ne $callerSession -or $call.user -ne $callerSid) { throw 'Task did not request the specific account and terminal session' }
+}
+Write-Host 'PASS task launch bound to caller SID and session, wrong task principal rejected'
+
+& {
+    $install = Make-Install 'inno-overwrite'
+    $exe = Join-Path $install 'tools/mat-capture/sunshine-plugin-mat-capture.exe'
+    Copy-Item -LiteralPath "$src/save-inno-mat-inventory.ps1" -Destination $kit
+    function Write-PinnedImage($Release) {
+        $strings = foreach ($key in $Release.Files.Keys | Where-Object { $_ -like '*.dll' }) {
+            [IO.Path]::GetFileName($key); $Release.Files[$key]
+        }
+        [IO.File]::WriteAllText($exe,([char]0+($strings -join ([string][char]0))+[char]0),[Text.Encoding]::Unicode)
+    }
+    Copy-Item -LiteralPath "$src/verify-install.ps1" -Destination $kit -Force
+    function Check-Standalone { & "$kit/verify-install.ps1" -InstallRoot $install -Offline -Source objects }
+    function Inventory($Action,$PackageHashes,$Approval,[switch]$CommittedNoMat) {
+        & "$kit/save-inno-mat-inventory.ps1" -InstallRoot $install -Action $Action -PackageHashes $PackageHashes -PreviousManifestSha256 $Approval -CommittedNoMat:$CommittedNoMat
+    }
+    function Get-ScheduledTask { return $separateTask }
+    $history = Join-Path $install '.mat-releases'
+    $catalog = Join-Path $history 'inno'
+    Write-PinnedImage $a
+    Inventory Trust
+    if (Test-Path $history) { throw 'Preparation wrote a persistent MAT inventory' }
+    Inventory Retain
+    Inventory Restore
+    if (@(Get-ChildItem $catalog -File).Count) { throw 'Aborted update left a receipt' }
+    Inventory Retain
+    Inventory Finish
+    Inventory Retain
+    if ((Check-Standalone).components.Count -ne 4) { throw 'Same-version native Inno identity' }
+    $c = Read-MatRelease "$root/C.json"
+    Copy-Item "$root/C/*" -Destination $install -Force -Recurse
+    Write-PinnedImage $c
+    $c.Files['tools/mat-capture/sunshine-plugin-mat-capture.exe'] = (Get-FileHash $exe).Hash.ToLowerInvariant()
+    if ((Check-Standalone).components.Count -ne 4) { throw 'Inno upgrade with both versions resident' }
+    Assert-MatRelease $install $c
+    $fixture.untrustedParent = $install
+    try {
+        Require-Failure { Check-Standalone } 'untrusted parent of the historical receipt'
+        Require-Failure { Inventory Trust } 'old installation ACLs before any hardening'
+    } finally { $fixture.untrustedParent = $null }
+    $fixture.customAclPath = Split-Path $install
+    try {
+        $fixture.customDacl = 'D:(A;;FA;;;BA)(A;;0x6;;;BU)'
+        Inventory Trust # Existing protected child; only new siblings can be created.
+        foreach ($right in '0x40','0x10000','0x40000','0x80000','0x100') {
+            $fixture.customDacl = 'D:(A;;FA;;;BA)(A;;'+$right+';;;BU)'
+            Require-Failure { Inventory Trust } "custom ancestor permits replacement or metadata changes: $right"
+        }
+        $fixture.customDacl = 'D:(A;;FA;;;BA)(A;;0x6;;;BU)'
+        foreach ($protected in $install,$history,$catalog) {
+            $fixture.customAclPath = $protected
+            Require-Failure { Inventory Trust } 'untrusted content creation inside installation or authority'
+        }
+    } finally { $fixture.customAclPath = $null }
+    $volumeRoot = [IO.Path]::GetPathRoot($install)
+    $modify = 'D:(A;;FA;;;BA)(A;;0x1301bf;;;AU)'
+    try {
+        $fixture.customDacl = $modify
+        $fixture.customAclPath = $volumeRoot
+        $fixture.volumeMapping = @{Drive='\Device\HarddiskVolume12';Volume='\Device\HarddiskVolume12';Mounted=$true;FixedNtfs=$true}
+        Inventory Trust
+        Require-Failure { Assert-MatInventoryPath $volumeRoot $volumeRoot } 'installation itself allows user writes'
+        $fixture.customAclPath = Split-Path $install
+        Require-Failure { Inventory Trust } 'non-root ancestor has identical Modify grant'
+        $fixture.customAclPath = $volumeRoot
+        foreach ($right in '0x40','0x40000','0x80000','GA') {
+            $fixture.customDacl = 'D:(A;;FA;;;BA)(A;;'+$right+';;;AU)'
+            Require-Failure { Inventory Trust } "unsafe volume root grant $right"
+        }
+        $fixture.customDacl = $modify
+        $fixture.volumeMapping.FixedNtfs = $false
+        Require-Failure { Inventory Trust } 'special root policy on a different file system'
+        $fixture.volumeMapping.FixedNtfs = $true
+        $fixture.volumeMapping.Mounted = $false
+        Require-Failure { Inventory Trust } 'unregistered drive letter for a real volume'
+        $fixture.volumeMapping.Mounted = $true
+        foreach ($target in '\??\C:\folder','\Device\Mup\server\share','\Device\HarddiskVolume12\folder','\Device\HarddiskVolume11','') {
+            $fixture.volumeMapping.Drive = $target
+            Require-Failure { Inventory Trust } 'aliased, network or unknown drive target'
+        }
+    } finally { $fixture.customAclPath = $null; $fixture.volumeMapping = $null }
+    Write-Host 'PASS NTFS volume-root Modify, same ACL below root, child delete, ACL ownership, non-NTFS, SUBST, network and unregistered letter models'
+    $extra = 'unregistered library'
+    $tmp = Join-Path $root 'inno-unknown.inert'
+    [IO.File]::WriteAllText($tmp,$extra)
+    $foreign = 'sunshine-sonic-mat-worker-'+(Get-FileHash $tmp).Hash.Substring(0,16)+'.dll'
+    $unknown = Join-Path (Split-Path $exe) $foreign
+    [IO.File]::Copy($tmp,$unknown)
+    Require-Failure { Inventory Retain } 'unrecognized old library must not gain a receipt'
+    Require-Failure { Check-Standalone } 'unregistered library with a correct content-based filename'
+    Require-Failure { Assert-MatRelease $install $c } 'unknown library in full installed inventory'
+    if ([IO.File]::ReadAllText($unknown) -ne $extra) { throw 'The Inno inventory changed an unrelated library' }
+    [IO.File]::Delete($unknown)
+    Inventory Retain
+    Inventory Finish
+    $prefix='tools/mat-capture/'
+    $catalogNames=@('sunshine-plugin-mat-capture.exe','sunshine-audio-route.exe','verify-install.ps1','mat-service.ps1','LICENSE.MinHook.txt')
+    $packageDigests=@(foreach($name in $catalogNames){$c.Files[$prefix+$name]})
+    foreach($role in 'sunshine-plugin-object-tap','sunshine-sonic-mat-worker'){
+        $key=@($c.Files.Keys | Where-Object { $_ -like "$prefix$role-*.dll" })[0]
+        $packageDigests+=$c.Files[$key]
+    }
+    $hashes=$packageDigests -join ','
+    Require-Failure { Inventory Park } 'no prior full inventory for removal'
+    $separateTask = @{TaskName='Sunshine MAT PCM';State='Ready';Actions=@(@{Arguments=('--supervise-bed "'+(Join-Path $install 'config/sunshine.conf')+'" "state" "worker"')})}
+    Require-Failure { Inventory Park $hashes } 'enabled manager still registered for this host'
+    if (!(Test-Path $exe)) { throw 'Refused no-MAT installation lost the active runtime' }
+    $separateTask.State = 'Disabled'
+    Inventory Image $hashes
+    Require-Failure { Inventory Image (('0'*64)+$hashes.Substring(64)) } 'old image differs before the drain command'
+    [IO.File]::Copy($tmp,$unknown)
+    Require-Failure { Inventory Park $hashes } 'cannot move an unknown file into the previous release'
+    [IO.File]::Delete($unknown)
+    $held=[IO.File]::Open($exe,'Open','Read','Read')
+    try { Require-Failure { Inventory Park $hashes } 'occupied verified runtime must remain in place' }
+    finally { $held.Dispose() }
+    if (!(Test-Path $exe)) { throw 'Failed removal lost the original capture' }
+    Inventory Park $hashes
+    if (Test-Path (Split-Path $exe)) { throw 'No-MAT upgrade left active helpers' }
+    Inventory Restore
+    Assert-MatRelease $install $c
+    $legacy=Get-Content "$root/C.json" -Raw | ConvertFrom-Json
+    ($legacy.files | Where-Object path -eq ($prefix+'sunshine-plugin-mat-capture.exe')).sha256=$c.Files[$prefix+'sunshine-plugin-mat-capture.exe']
+    $manifest=Join-Path $history 'inno-previous.json'
+    @{schema='sunshine-mat-release-v1';files=@($legacy.files[0])} | ConvertTo-Json -Depth 5 | Set-Content $manifest -Encoding utf8
+    Require-Failure { Inventory Image '' ((Get-FileHash $manifest).Hash) } 'independently digested but incomplete approval'
+    $legacy | ConvertTo-Json -Depth 5 | Set-Content $manifest -Encoding utf8
+    $approval=(Get-FileHash $manifest).Hash
+    Require-Failure { Inventory Park '' ('0'*64) } 'incorrect external previous-manifest digest'
+    Inventory Park '' $approval
+    Inventory Recover '' $approval
+    Assert-MatRelease $install $c
+    Inventory Park '' $approval
+    [IO.File]::Delete((Join-Path $kit 'inno-mat-change.txt')) # fresh Setup process after abrupt exit
+    Require-Failure { Inventory Recover -CommittedNoMat } 'registered ordinary package lacks approval for parked files'
+    if ((Test-Path (Split-Path $exe)) -or !(Test-Path (Join-Path $history 'inno-disabled.pending'))) { throw 'Unverified parked runtime changed after committed ordinary update' }
+    Inventory Recover '' $approval -CommittedNoMat
+    $backup=@(Get-ChildItem $history -Directory -Filter 'inno-disabled-*')
+    if ($backup.Count -ne 1 -or (Test-Path (Split-Path $exe))) { throw 'Verified no-MAT archive not committed' }
+    [IO.Directory]::Move($backup[0].FullName,(Split-Path $exe))
+    Write-PinnedImage $a
+    if ((Check-Standalone).components.Count -ne 4) { throw 'Inno downgrade with both versions resident' }
+    $oldKey = @($a.Files.Keys | Where-Object { $_ -like '*object-tap-*.dll' })[0]
+    $oldDll = Join-Path $install $oldKey
+    [IO.File]::WriteAllText($oldDll,'different bytes under the original pinned name')
+    Require-Failure { Inventory Retain } 'altered pinned library during Inno upgrade'
+    if ([IO.File]::ReadAllText($oldDll) -ne 'different bytes under the original pinned name') { throw 'The inventory modified the rejected library' }
+    [IO.File]::WriteAllBytes($exe,[byte[]]@(120,121,122))
+    Require-Failure { Inventory Retain } 'undecodable legacy pin set cannot authorize files'
+}
+Write-Host 'PASS protected full and legacy Inno inventories, MAT-to-MAT, no-MAT park/rollback/interruption/commit, foreign file, busy file, tainted DLL and untrusted parent'
+
+& {
+    $install = Make-Install 'inno-after-maintenance'
+    $prefix='tools/mat-capture/'
+    function RegistryHashes($Release) {
+        $digests = foreach ($key in 'sunshine-plugin-mat-capture.exe','sunshine-audio-route.exe','verify-install.ps1','mat-service.ps1','LICENSE.MinHook.txt','sunshine-plugin-object-tap-*.dll','sunshine-sonic-mat-worker-*.dll') {
+            $path = @($Release.Files.Keys | Where-Object { $_ -like ($prefix+$key) })[0]
+            $Release.Files[$path]
+        }
+        return $digests -join ','
+    }
+    function Native($Action,$Registry,$Approval) {
+        & "$kit/save-inno-mat-inventory.ps1" -InstallRoot $install -Action $Action -PackageHashes $Registry -PreviousManifestSha256 $Approval
+    }
+    function Get-ScheduledTask { return }
+    $fixture.running=$false
+    $old = RegistryHashes $a
+    $maint = & "$kit/install-bed.ps1" -InstallRoot $install -Build "$root/B/tools/mat-capture" -HostPackage "$root/B" -ApprovedManifest "$root/B.json" -PreviousManifest "$root/A.json" -Source objects
+    $mirror = Join-Path $install '.mat-releases/maintenance-current.json'
+    if ((Get-FileHash $mirror).Hash -ne (Get-FileHash "$root/B.json").Hash) { throw 'Maintenance did not publish its approved input' }
+    Native Trust $old
+    Native Image $old
+    Native Retain $old
+    Native Finish $old
+    Native Park $old
+    Native Recover $old
+    $runtime = Join-Path $install 'tools/mat-capture'
+    $route = Join-Path $runtime 'sunshine-audio-route.exe'
+    $bytes = [IO.File]::ReadAllBytes($route)
+    try {
+        [IO.File]::WriteAllText($route,'neither approved release')
+        Require-Failure { Native Image $old } 'partial maintenance set cannot authorize a newer capture'
+        Require-Failure { Native Park $old } 'mixed or damaged release cannot be removed'
+    } finally { [IO.File]::WriteAllBytes($route,$bytes) }
+    Require-Failure { Native Image $old ('0'*64) } 'explicitly wrong external approval is final'
+    & "$kit/restore-mat-release.ps1" -InstallRoot $install -Transaction $maint.backup | Out-Null
+    if ((Get-FileHash $mirror).Hash -ne (Get-FileHash "$root/A.json").Hash) { throw 'Rollback did not republish the approved previous input' }
+    Native Image (RegistryHashes $b)
+    # A later native package can supersede a leftover maintenance receipt.
+    $later = Read-MatRelease "$root/C.json"
+    Copy-Item -Path "$root/C/tools/mat-capture/*" -Destination $runtime -Force
+    Native Image (RegistryHashes $later)
+}
+Write-Host 'PASS custom ancestor create-only vs replace permission, maintenance -> native on/off and recovery, whole-set refusal, approved rollback and newer native authority'

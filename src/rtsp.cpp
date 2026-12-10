@@ -11,6 +11,8 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <moonlight-common-c/src/Limelight-internal.h>
+#include <moonlight-common-c/src/RtpCcfb.h>
+#include <moonlight-common-c/src/Rtsp.h>
 }
 
 // standard includes
@@ -52,6 +54,9 @@ extern "C" {
 #include "src/log_text.h"
 #include "stream.h"
 #include "streaming/audio_budget.h"
+#ifdef _WIN32
+  #include "usb_stream_tunnel.h"
+#endif
 #include "streaming/client_framerate.h"
 #include "streaming/expected_failures.h"
 #include "streaming/fec.h"
@@ -1306,6 +1311,14 @@ namespace rtsp_stream {
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
   }
 
+  static bool
+  supports_video_ccfb(const launch_session_t &session) {
+#ifdef _WIN32
+    if (session.direct_usb_video) return false;
+#endif
+    return !session.control_only;
+  }
+
   bool
   cmd_describe(rtsp_server_t *server, tcp::socket &sock, launch_session_t &session, msg_t &&req) {
     OPTION_ITEM option {};
@@ -1399,6 +1412,9 @@ namespace rtsp_stream {
     ss << "a=x-ss-general.encryptionSupported:" << encryption_flags_supported << std::endl;
     ss << "a=x-ss-video[0].fecControlVersion:1" << std::endl;
     ss << "a=x-ss-video[0].fecInterleaveVersion:1" << std::endl;
+    if (supports_video_ccfb(session)) {
+      ss << "a=" CCFB_HOST_ATTRIBUTE ":1" << std::endl;
+    }
     ss << "a=x-ss-general.encryptionRequested:" << encryption_flags_requested << std::endl;
 
     // 记录加密请求状态用于调试
@@ -1423,11 +1439,13 @@ namespace rtsp_stream {
 
 #ifdef _WIN32
     // Clients that do not advertise CAPABILITY_PYROWAVE ignore this Windows
-    // extension and negotiate one of the legacy formats below. Do not
-    // advertise it if this host cannot create the Vulkan runtime device; that
-    // lets clients fall back before ANNOUNCE instead of failing on the first
-    // encoded frame.
-    if (pyrowave::is_server_runtime_available()) {
+    // extension and negotiate one of the legacy formats below. The advertisement
+    // is optimistic: the client's capability is not visible until ANNOUNCE, so
+    // the runtime probe runs (in its own process, once) only when a client
+    // actually selects the format there. A host whose probe fails stops
+    // advertising for the rest of the process, and the client falls back to a
+    // legacy format on its next connection.
+    if (pyrowave::may_advertise()) {
       // Select PyroWave only through the versioned x-ss-pyrowave contract.
       // Do not put its out-of-range numeric ID in the legacy bitStreamFormat
       // attribute, which older clients may parse.
@@ -1628,9 +1646,25 @@ namespace rtsp_stream {
     }
   };
 
+#ifdef _WIN32
+  static void
+  attach_direct_usb_video_header(OPTION_ITEM &head, OPTION_ITEM &video,
+    const launch_session_t &session) {
+    if (!session.direct_usb_video) return;
+    video.option = const_cast<char *>("X-SS-USB-Video-Version");
+    video.content = const_cast<char *>("1");
+    auto tail = &head;
+    while (tail->next) tail = tail->next;
+    tail->next = &video;
+  }
+#endif
+
   void
   cmd_announce(rtsp_server_t *server, tcp::socket &sock, launch_session_t &session, msg_t &&req) {
     OPTION_ITEM option {};
+#ifdef _WIN32
+    OPTION_ITEM usb_video_option {};
+#endif
 
     // I know these string literals will not be modified
     option.option = const_cast<char *>("CSeq");
@@ -1652,6 +1686,9 @@ namespace rtsp_stream {
         dynamic_hdr_headers.attach(option);
         mat_live_response_headers_t mat_headers(session.mat_live_selected ? session.mat_live.get() : nullptr);
         mat_headers.attach(option);
+#ifdef _WIN32
+        attach_direct_usb_video_header(option, usb_video_option, session);
+#endif
         respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
       }
       else {
@@ -1700,10 +1737,8 @@ namespace rtsp_stream {
 
     // Dynamic HDR negotiation (Sunshine extension, opt-in by client).
     // Deliberately NO try_emplace defaults here: an absent attribute must
-    // reach the parser as absent, not as "0" — a defaulted "0" would look
-    // like a client that reported "no capabilities" and get it downgraded
-    // from the unconditional HDR10+ of previous versions (see
-    // parse_dynamic_hdr_request()'s caps_reported contract).
+    // reach the parser as absent. An explicit "0" opts out of all dynamic
+    // formats; only a missing attribute can use legacy compatibility.
 
     // Audio codec selection (Sunshine extension, opt-in by client).
     // 0 = Opus (default, backward compatible)
@@ -1848,6 +1883,10 @@ namespace rtsp_stream {
       config.audioQosType = getArg("x-nv-aqos.qosTrafficType"sv);
       config.videoQosType = getArg("x-nv-vqos[0].qosTrafficType"sv);
       config.encryptionFlagsEnabled = getArg("x-ss-general.encryptionEnabled"sv);
+      const auto ccfb = args.find(CCFB_CLIENT_ATTRIBUTE);
+      config.video_ccfb = supports_video_ccfb(session) && session.setup_video && config.controlProtocolType == 13 &&
+                          (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2) &&
+                          ccfb != args.end() && ccfb->second == "1";
       const auto fec_summary = args.find("x-ml-video.fecSummaryVersion"sv);
       const auto interleave = args.find("x-ml-video.fecInterleaveVersion"sv);
       config.interleave_video_fec = interleave != args.end() && interleave->second == "1";
@@ -2189,12 +2228,15 @@ namespace rtsp_stream {
     const hdr::dynamic_hdr_selection_t dynamic_hdr_selection = hdr::select_dynamic_hdr(
       dynamic_hdr_request,
       {
+        .luminance_analysis_enabled = config::video.hdr_luminance_analysis != "off",
+        .encoder_caps = video::dynamic_hdr_encoder_caps(config.monitor),
         .video_format = config.monitor.videoFormat,
         .dynamic_range_mode = config.monitor.dynamicRange,
         .synthetic_hdr_enabled = session.synthetic_hdr.enabled,
         .pyrowave_dynamic_hdr_mapping = config.monitor.pyrowave_dynamic_hdr_mapping,
       });
     config.monitor.dynamic_hdr_format = hdr::to_wire(dynamic_hdr_selection.format);
+    config.monitor.dynamic_hdr_additional_payloads = dynamic_hdr_selection.additional_payloads;
     session.negotiated_dynamic_hdr_format = config.monitor.dynamic_hdr_format;
     session.negotiated_dynamic_hdr_fallback =
       dynamic_hdr_selection.fallback_reason != hdr::dynamic_hdr_fallback_e::none ? std::string(hdr::to_string(dynamic_hdr_selection.fallback_reason)) : std::string {};
@@ -2202,13 +2244,10 @@ namespace rtsp_stream {
         dynamic_hdr_request.caps_mask != 0 &&
         dynamic_hdr_request.preference != hdr::dynamic_hdr_preference_e::hdr10_only &&
         dynamic_hdr_selection.format == hdr::dynamic_hdr_format_e::none) {
-      BOOST_LOG(warning) << "Rejecting PyroWave dynamic HDR request: frame metadata mapping contract is unavailable"sv;
-      respond(sock, session, &option, 415, "UNSUPPORTED MEDIA TYPE", req->sequenceNumber, {});
-      return;
-    }
-    if (pyrowave::is_experimental_video_format(static_cast<std::uint32_t>(config.monitor.videoFormat)) &&
-        config.monitor.dynamic_hdr_format != 0 && config::video.hdr_luminance_analysis == "off") {
-      BOOST_LOG(warning) << "Rejecting PyroWave dynamic HDR request: HDR luminance analysis is disabled"sv;
+      BOOST_LOG(warning) << "Rejecting PyroWave dynamic HDR request: "sv
+                         << (config::video.hdr_luminance_analysis == "off" ?
+                              "HDR luminance analysis is disabled"sv :
+                              "frame metadata mapping contract is unavailable"sv);
       respond(sock, session, &option, 415, "UNSUPPORTED MEDIA TYPE", req->sequenceNumber, {});
       return;
     }
@@ -2227,6 +2266,31 @@ namespace rtsp_stream {
       BOOST_LOG(info) << "Control-only session detected: client "sv << logging::quoted_name(session.client_name) << " will only provide input control"sv;
     }
 
+#ifdef _WIN32
+    const auto usb_video = args.find("x-ml-video.usbStreamVersion"sv);
+    if (session.direct_usb_video || usb_video != args.end()) {
+      // videoBroadcastThread drops every frame above stream::max_encodable_frame_bytes(packetsize), and
+      // the regular path leaves that ceiling to the client's packet size. Direct USB holds it to the
+      // ceiling of the smallest packet size Moonlight clients negotiate (1024 bytes, moonlight-common-c's
+      // remote IPv4 cap), so a smaller request is refused here instead of dropping frames once the
+      // session runs.
+      constexpr int moonlight_min_packetsize = 1024;
+      const auto usb_min_frame_bytes = stream::max_encodable_frame_bytes(moonlight_min_packetsize);
+      const bool usb_packet_size_ok = config.packetsize <= 65000 &&
+                                      stream::max_encodable_frame_bytes(config.packetsize) >= usb_min_frame_bytes;
+      if (!usb_packet_size_ok) {
+        BOOST_LOG(warning) << "Rejecting direct USB video: packet size "sv << config.packetsize
+                           << " cannot carry a "sv << usb_min_frame_bytes << "-byte frame"sv;
+      }
+      if (!session.direct_usb_video || !session.direct_usb_video->active() || usb_video == args.end() ||
+          usb_video->second != "1" || !session.setup_video || session.control_only ||
+          !usb_packet_size_ok) {
+        respond(sock, session, &option, 461, "Direct USB Video Unavailable", req->sequenceNumber, {});
+        return;
+      }
+    }
+#endif
+
     // Check that any required encryption is enabled
     // 对于仅控制流会话，跳过视频/音频加密检查
     if (!session.control_only) {
@@ -2242,6 +2306,10 @@ namespace rtsp_stream {
 
     if (!session.client_cert_uuid.empty() && !nvhttp::is_client_enabled(session.client_cert_uuid)) {
       respond(sock, session, &option, 403, "Client disabled or unpaired", req->sequenceNumber, {});
+      return;
+    }
+    if (session.privacy_lease && !session.privacy_lease->load()) {
+      respond(sock, session, &option, 503, "Privacy screen unavailable", req->sequenceNumber, {});
       return;
     }
     std::string announce_payload { payload };
@@ -2264,6 +2332,7 @@ namespace rtsp_stream {
     if (session.mat_live_selected) BOOST_LOG(info) << "Native live MAT negotiated: AEAD counter64; no finite replay";
     session.nvidia_vsync_lease.reset();
     session.touch_keyboard_lease.reset();
+    session.privacy_lease.reset();
 
     if (!session.client_cert_uuid.empty()) {
       family_observation.now = client_family::unix_now();
@@ -2276,6 +2345,9 @@ namespace rtsp_stream {
     dynamic_hdr_headers.attach(option);
     mat_live_response_headers_t mat_headers(session.mat_live_selected ? session.mat_live.get() : nullptr);
     mat_headers.attach(option);
+#ifdef _WIN32
+    attach_direct_usb_video_header(option, usb_video_option, session);
+#endif
 
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
   }

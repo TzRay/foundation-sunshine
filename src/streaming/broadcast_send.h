@@ -65,16 +65,17 @@ namespace streaming {
 
   // A paced batch already consumed its time slot. On local backpressure
   // discard the unsent tail instead of retrying it or building up a queue.
-  template <class Active, class SendBatch, class SendPacket>
+  template <class Active, class SendBatch, class SendPacket, class Submitted = decltype([](std::size_t, std::size_t) {})>
   video_batch_result_t
-  submit_video_batch(platf::batched_send_info_t &batch, Active active, SendBatch send_batch, SendPacket send_packet) {
+  submit_video_batch(platf::batched_send_info_t &batch, Active active, SendBatch send_batch, SendPacket send_packet, Submitted submitted = {}) {
     if (!active()) return {};
-    const auto submitted = send_batch(batch);
-    video_batch_result_t result { std::min(batch.block_count, submitted.packets_accepted), 0, submitted };
-    if (submitted.status == platf::batch_send_status_e::would_block) {
+    const auto batch_result = send_batch(batch);
+    video_batch_result_t result { std::min(batch.block_count, batch_result.packets_accepted), 0, batch_result };
+    if (result.sent) submitted(batch.block_offset, result.sent);
+    if (batch_result.status == platf::batch_send_status_e::would_block) {
       result.dropped_for_backpressure = batch.block_count - result.sent;
     }
-    if (submitted.status != platf::batch_send_status_e::fallback) return result;
+    if (batch_result.status != platf::batch_send_status_e::fallback) return result;
 
     // Some platforms accept a prefix of the batch before falling back.
     for (std::size_t i = result.sent; i < batch.block_count && active(); ++i) {
@@ -91,6 +92,7 @@ namespace streaming {
       };
       if (send_packet(packet)) {
         ++result.sent;
+        submitted(block, 1);
       }
       else if (packet.would_block) {
         result.dropped_for_backpressure = batch.block_count - i;

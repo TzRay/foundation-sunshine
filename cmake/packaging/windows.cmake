@@ -50,6 +50,15 @@ install(FILES "${CMAKE_SOURCE_DIR}/NOTICE"
         COMPONENT application)
 
 install(TARGETS sunshine RUNTIME DESTINATION "." COMPONENT application)
+configure_file("${CMAKE_MODULE_PATH}/packaging/verify-strict-easytier-package.cmake.in"
+    "${CMAKE_BINARY_DIR}/verify-strict-easytier-package.cmake" @ONLY)
+if(SUNSHINE_BUNDLED_STRICT_EASYTIER)
+  install(FILES "${SUNSHINE_STRICT_EASYTIER_DIR}/easytier-core.exe"
+                "${SUNSHINE_STRICT_EASYTIER_DIR}/wintun.dll"
+          DESTINATION "tools/EasyTier-Strict" COMPONENT application)
+  install(FILES ${SUNSHINE_STRICT_EASYTIER_LICENSES}
+          DESTINATION "licenses/easytier-strict" COMPONENT application)
+endif()
 install(FILES "${sunshine_webp_SOURCE_DIR}/COPYING"
         DESTINATION "licenses/libwebp" RENAME "LICENSE.txt" COMPONENT application)
 install(FILES "${sunshine_webp_SOURCE_DIR}/PATENTS"
@@ -106,6 +115,10 @@ install(TARGETS audio-info RUNTIME DESTINATION "tools" COMPONENT audio)
 # Mandatory tools
 install(TARGETS sunshinesvc RUNTIME DESTINATION "tools" COMPONENT application)
 install(TARGETS qiin-tabtip RUNTIME DESTINATION "tools" COMPONENT application)
+install(TARGETS alkaidlab_pyrowave_probe RUNTIME DESTINATION "tools" COMPONENT application)
+# The host runs the probe next to its own executable: a targeted build of sunshine must produce
+# the tool as well, or the probe cannot start and PyroWave stays unavailable in that build.
+add_dependencies(sunshine alkaidlab_pyrowave_probe)
 
 # The touch application command uses this host-owned protocol launcher. It is
 # published from tools/sparxie-launch when the Windows SDK build has dotnet.
@@ -130,10 +143,15 @@ install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/migration/"
         COMPONENT assets)
 # Portable initialization and uninstall scripts and language files
 install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/install_portable.bat"
+              "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/启动说明.txt"
+              "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/Startup Guide.txt"
         DESTINATION "."
         COMPONENT application)
 install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/uninstall_portable.bat"
         DESTINATION "."
+        COMPONENT application)
+install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/portable-autostart.ps1"
+        DESTINATION "scripts"
         COMPONENT application)
 install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/misc/shell/remove-shell-menus.ps1"
         DESTINATION "scripts"

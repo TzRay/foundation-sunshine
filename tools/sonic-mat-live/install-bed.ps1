@@ -127,6 +127,7 @@ try {
         $result | Add-Member -NotePropertyName approvedVersion -NotePropertyValue $approved.Version
         $result | Add-Member -NotePropertyName backup -NotePropertyValue $out
         $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
+        Publish-MatMaintenanceInventory $install (Join-Path $out 'approved.json')
         [IO.File]::Delete($pending)
     } catch {
         $failure = $_

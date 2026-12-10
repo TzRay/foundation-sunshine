@@ -5,6 +5,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <map>
 #include <functional>
 #include "webhook.h"
@@ -92,10 +93,10 @@ namespace webhook {
 
     /**
      * @brief 生成与生产通知相同外层结构的测试 payload
-     * @param is_chinese 是否使用中文
+     * @param locale Sunshine 配置的语言
      * @return JSON字符串
      */
-    std::string generate_test_json_payload(bool is_chinese) const;
+    std::string generate_test_json_payload(std::string_view locale) const;
 
   private:
     format_type_t format_type_;

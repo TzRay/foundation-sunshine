@@ -31,6 +31,20 @@ function Move-MatUnit([string]$From,[string]$To) {
 }
 '@
 Add-Content -LiteralPath "$kit/mat-service.ps1" -Value @'
+$fixtureReadVolume = ${function:Get-MatVolumeMapping}
+function Get-MatVolumeMapping([string]$Root) {
+    if ($fixture.volumeMapping) { return $fixture.volumeMapping }
+    & $fixtureReadVolume $Root
+}
+function Get-Acl($LiteralPath) {
+    # Model NTFS descriptors, keeping the real ACL policy and parent traversal.
+    $dacl = if ($LiteralPath -eq $fixture.untrustedParent) { 'D:(A;;FA;;;BU)' }
+            elseif ($LiteralPath -eq $fixture.customAclPath) { $fixture.customDacl }
+            else { 'D:(A;;FA;;;BA)(A;;GRGX;;;BU)' }
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm('O:BA'+$dacl)
+    return $acl
+}
 function Get-MatServiceTarget([string]$InstallRoot) {
     Assert-MatDeploymentEntry $InstallRoot
     if ($fixture.otherService) { throw 'Fixture service belongs to another installation' }
@@ -123,7 +137,12 @@ function Make-Package([string]$Version,[string]$WebVersion) {
     [IO.File]::WriteAllText("$p/assets/web/index.html","homepage $WebVersion")
     foreach ($ext in 'css','js') { [IO.File]::WriteAllText("$p/assets/web/assets/app-$WebVersion.$ext",'asset') }
     foreach ($name in Get-MatRuntimeNames) {
-        if ($name -eq 'sunshine-plugin-mat-capture.exe') { [IO.File]::Copy($inertCapture,"$runtime/$name"); continue }
+        if ($name -eq 'sunshine-plugin-mat-capture.exe') {
+            [IO.File]::Copy($inertCapture,"$runtime/$name")
+            # Keep the inert drain executable runnable but distinguish releases.
+            [IO.File]::AppendAllText("$runtime/$name",$Version)
+            continue
+        }
         [IO.File]::WriteAllText("$runtime/$name","inert $Version $name")
         if ($name.EndsWith('.dll')) {
             $suffix = (Get-FileHash -LiteralPath "$runtime/$name").Hash.ToLowerInvariant().Substring(0,16)
@@ -362,16 +381,67 @@ try {
 # freshly applied generation never becomes ready.
 Copy-Item -LiteralPath "$src/verify-managed-bed.ps1" -Destination $kit
 Add-Content -LiteralPath "$kit/mat-service.ps1" -Value @'
-function Wait-MatManager { throw 'simulated capture failure' }
+function Wait-MatManager {
+    param($Applied,$State,$StateFile)
+    if (!$fixture.successResult) {
+        $fixture.managerRunning = !$fixture.simulateExit
+        throw 'simulated capture failure'
+    }
+    $fixture.managerRunning=$true
+    return @{state=$State;publisher_created=$fixture.epoch;publisher_pid=0;log=(Join-Path $root 'synthetic-capture.log')}
+}
+function Assert-MatTaskCaller { }
+function Start-MatTaskInCurrentSession { $fixture.managerRunning=$true }
+function Start-Process($FilePath,$ArgumentList,$WindowStyle,[switch]$PassThru,$RedirectStandardOutput,$RedirectStandardError) {
+    if ($ArgumentList -notmatch '--output "([^"]+)"') { throw 'Missing private pipe result path' }
+    $result=$Matches[1]
+    if (!$result.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Private pipe result escaped the fixture' }
+    $hash='a'*64
+    @{result='PASS';cycles=2400;sha256=$hash} | ConvertTo-Json | Set-Content -LiteralPath $result -Encoding utf8
+    [IO.File]::WriteAllText((Join-Path $root 'synthetic-capture.log'),"LEASE_END_ACK cycles=2400 sha256=$hash BED_STOP verified=1")
+    return @{owned=$true}
+}
+function Wait-MatPipeVerifier($Reader,$Seconds,$StopSource,$Name) { if (!$Reader.owned) { throw 'Foreign reader' }; & $StopSource }
 '@
+Add-Content -LiteralPath "$kit/release-install.ps1" -Value @'
+function Get-MatPcmTask {
+    if (!$fixture.taskExists) { return }
+    $state = if (!$fixture.taskEnabled) { 'Disabled' } elseif ($fixture.managerRunning) { 'Running' } else { 'Ready' }
+    return @{State=$state}
+}
+function Assert-MatTaskSession { }
+function Start-ScheduledTask { $fixture.managerRunning=$true }
+'@
+$fixture.taskExists=$true
+$fixture.taskEnabled=$true
 foreach ($running in $false,$true) {
-    $fixture.running=$false
-    if ($running) { Start-MatHost }
-    $epoch = $fixture.epoch
-    Require-Failure { & "$kit/verify-managed-bed.ps1" -Config $testConfig -Build $root -Python 'unused' -Output "$root/verify-failure-$running" } 'managed capture error'
-    if ($fixture.running -ne $running -or $fixture.epoch -lt $epoch+1+[int]$running -or
-        [Convert]::ToBase64String([IO.File]::ReadAllBytes($testConfig)) -ne [Convert]::ToBase64String($before)) {
-        throw 'Managed verification failed to restore config or host state'
+    foreach ($manager in $false,$true) {
+      foreach ($success in $false,$true) {
+        $fixture.running=$false
+        $fixture.managerRunning=$manager
+        $fixture.simulateExit=$manager
+        $fixture.successResult=$success
+        if ($running) { Start-MatHost }
+        $epoch = $fixture.epoch
+        $out="$root/verify-$running-$manager-$success"
+        $run={ & "$kit/verify-managed-bed.ps1" -Config $testConfig -Build $root -Python 'unused' -Output $out -Seconds 5 }
+        if ($success) {
+            & $run
+            if ((Get-Content "$out/result.json" -Raw | ConvertFrom-Json).result -ne 'PASS') { throw 'Managed success result missing' }
+        } else { Require-Failure $run 'managed capture error' }
+        if ($fixture.running -ne $running -or $fixture.epoch -lt $epoch+1+[int]$running -or
+            $fixture.managerRunning -ne $manager -or !$fixture.taskEnabled -or
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($testConfig)) -ne [Convert]::ToBase64String($before)) {
+            throw 'Managed verification failed to restore config, host or task state'
+        }
+      }
     }
 }
-Write-Host 'PASS live objects identity without a manager task, managed verification restoration'
+$epoch=$fixture.epoch
+foreach ($exists in $false,$true) {
+    $fixture.taskExists=$exists
+    $fixture.taskEnabled=$false
+    Require-Failure { & "$kit/verify-managed-bed.ps1" -Config $testConfig -Build $root -Python 'unused' -Output "$root/verify-inactive-$exists" } 'disabled or missing task'
+    if ($fixture.epoch -ne $epoch -or $fixture.taskEnabled) { throw 'Verification changed a disabled or missing task' }
+}
+Write-Host 'PASS live objects identity, all four host/task states on both success and failure, disabled and missing task preflight'

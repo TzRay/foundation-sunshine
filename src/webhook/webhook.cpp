@@ -1145,7 +1145,7 @@ namespace webhook {
       }
       auto delivery = make_delivery(
         settings,
-        g_webhook_format.generate_test_json_payload(use_chinese_content()),
+        g_webhook_format.generate_test_json_payload(config::sunshine.locale),
         -1,
         "webhook_test",
         false,

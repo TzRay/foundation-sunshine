@@ -60,6 +60,7 @@ namespace perf {
   };
 
   enum class pyrowave_queue_event_e { replaced_pending, dropped_full };
+  enum class pyrowave_queue_event_e { replaced_pending, dropped_full, prefix_submitted };
 
   void begin_session(const session_metadata_t &metadata);
   void end_session(std::uint32_t session_id);

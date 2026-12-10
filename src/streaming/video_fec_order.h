@@ -23,10 +23,10 @@ namespace video_fec {
 
   // Commit every block's range before either sender can submit its first batch.
   // Keep the full counter for streamPacketIndex; only RTP truncates it to 16 bits.
-  template<class InterleavedSender, class BlockSender>
-  void send_frame(const frame_t &frame, bool mixed, std::uint32_t &next_sequence,
+  template<class Sequence, class InterleavedSender, class BlockSender>
+  void send_frame(const frame_t &frame, bool mixed, Sequence &next_sequence,
                   InterleavedSender send_interleaved, BlockSender send_block) {
-    std::array<std::uint32_t, max_blocks> bases {};
+    std::array<Sequence, max_blocks> bases {};
     auto end = next_sequence;
     for (std::size_t g = 0; g < frame.count; ++g) {
       bases[g] = end;

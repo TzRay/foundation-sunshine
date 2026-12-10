@@ -63,10 +63,10 @@ codec              = HEVC
 停止视频会话 → 重新协商 → 重建解码器 → 请求 IDR → 恢复播放
 ```
 
-已实现说明：DV 激活时 HDR10+ SEI **仍然并行发送**（HDR Dual Carry 实践，
-ST 2094-40 与 DV RPU 共存于一条码流是既有生态做法）。DV 解码器忽略 SEI，
-HDR10+ 设备忽略 RPU，互不干扰；降级路径也因此天然存在。"只选一种"约束的
-实质是不中途切换，而非互斥传输。
+原生 NVENC 和 AMF 按会话选择写入动态元数据。选中 Dolby Vision 时写入 RPU，
+选中 HDR10+ 时写入 HDR10+ SEI。HDR10 兼容基础层仍带静态元数据。
+DV 8.1 会话并行发送保留：客户端同时上报了 HDR10+ 能力位时，HDR10+ SEI 与 RPU
+共存于一条码流（HDR Dual Carry）；未上报该能力位时只写 RPU。
 
 ### 2.3 Dolby Vision 必须走 Direct Surface
 
@@ -256,21 +256,31 @@ map + `MAX_TRACKED_FRAMES` 上限）已经是这个模式；NVENC 用
 
 ```text
 make_nvenc/amf_encode_session
-    └─ 协商为 DV 且 分析器可用 且 最终色彩空间为 PQ 时
+    └─ 协商为 DV 且 分析器可用 且 最终色彩空间符合协商 profile 时
        从主机显示的【原始】mastering 元数据（未经客户端峰值调整）配置 L6
 encode_frame(frame_index)            提交侧
+    └─ device.collect_hdr_luminance_stats()
+       启动期间非阻塞收取已完成的 GPU 统计，无新捕获画面时也能推进；每份在途分析最多主动提交一次
+    └─ prepare_frame(hdr_luminance_stats, now)
+       冷启动继续转换/分析，但在能生成合法 RPU 前暂缓编码；首次实际带 RPU 输出前持续请求 IDR
+       等待上限 1500 ms，超时则关闭当前编码会话的 DV、以基础层 IDR 开播，不自动中途恢复 RPU
     └─ stage(frame_index, hdr_luminance_stats)
-       统计缺失时复用上次有效值；首帧前无统计则不发 RPU（与 HDR10+ 冷启动一致）
+       统计缺失时复用上次有效值；首次实际输出前保留初始 scene refresh，避免首提交丢失时消耗它
 encode_nvenc/amf 输出侧
     └─ inject(encoded_frame.frame_index, data)
        按编码器自己的输出帧号取回 RPU，追加为 AU 最后一个 NAL
+       首次输出必须为 IDR；若该 IDR 注入失败，明确关闭当前编码会话 DV 后发送兼容基础层
 在途队列溢出
     └─ 停止本会话 DV（清空队列，宁可无 RPU 也不错位）
 ```
 
+启动保护共用于原生 NVENC/AMF 的 DV 8.1/8.4，会与 HLG/Vivid 的等待同时计时，
+不叠加两次超时。后续新连接或编码器重建会重新配置 DV。此保护不增加稳态视频缓存，
+也不将异步统计的样本序号解释为捕获帧号：首帧元数据新鲜度与设备实际进入 DV 的行为仍需实机验证。
+
 范围限定：**仅 NVENC 与 AMF 原生路径**。avcodec 路径（软件/QSV）的 AVPacket
 无法原地扩容，注入不可行 —— 协商为 DV 却落到 avcodec 编码器时记录警告并继续
-发 HDR10（基础层本就兼容）。分析器不可用或最终色彩空间非 PQ 时同样跳过。
+发兼容基础层。分析器不可用或最终色彩空间与协商 profile 不匹配时同样跳过。
 
 ---
 
@@ -309,33 +319,41 @@ dynamic_hdr_caps:
                                         4 dolby_vision_profile_81）
   X-SS-Dynamic-HDR-Fallback:   <枚举名>  仅当客户端具备/请求了 DV 却未获选时出现
 
-主机侧无开关：协商无条件参与（客户端上报能力即协商）。开关在 Sony 电视
-端到端点亮验证后移除 —— 安全边界由协商模型本身提供：客户端不报 DV 位
-就永远不会协商出 DV，任何门失败直落 HDR10。
+主机侧开关 `hdr_luminance_analysis = off` 关闭动态 HDR 协商。`auto` 与 `on` 都启用协商。HEVC 和 AV1
+按客户端能力和编码器可写入的格式选择。PyroWave 使用单独的帧元数据映射，映射可用时按客户端能力、
+偏好和会话的传递函数选择。客户端须上报对应 DV 能力位才能选中 Dolby Vision。
 ```
 
-兼容规则：**未上报能力位的旧客户端保持现状** —— HDR10+ 仍无条件发送（历版
-Sunshine 的行为）；只有显式上报能力位的客户端才会被协商降级（例如上报掩码
-不含 HDR10+ 位 → 纯 HDR10）。畸形参数整体回退到传统语义，单个坏字段不会把
-客户端悄悄降级。
+有效的能力报告优先。客户端明确选择基础 HDR、上报零或能力掩码无效时，保留基础 HDR 串流。
+完全省略能力字段的旧客户端保留主机编码路径支持的 HDR10+ 和 HDR Vivid 兼容输出。
+纯 HDR10 会话保留静态元数据，并跳过动态亮度分析和动态元数据注入。
+
+PyroWave 会话有单独的拒绝条件。如果客户端上报了已知动态 HDR 能力、请求使用动态 HDR，
+但主机无法选出兼容格式，`ANNOUNCE` 返回 `415 Unsupported Media Type`。
+例如，HLG 会话只上报 HDR10+ 能力时会触发这个条件。要继续使用基础 HDR，客户端需重新请求基础 HDR。
 
 ### 4.2 主机选择逻辑
 
+以下以已上报能力的 HEVC 或 AV1 PQ 会话为例，客户端偏好为「自动」，主机已启用动态 HDR 协商。
+
 ```cpp
-if (client.dv81 && codec == HEVC && colorspace == BT2020_PQ && bit_depth == 10 &&
-    client.direct_surface && !client.frame_generation &&
-    host.rpu_generator_available && host.hevc_packet_injection_available) {
+if (codec == HEVC && client.dv81 && client.direct_surface && host.dv81) {
   selected = DOLBY_VISION_PROFILE_81;
 } else if (client.hdr10plus && host.hdr10plus) {
   selected = HDR10_PLUS;
+} else if (codec == HEVC && client.vivid_pq && host.vivid_pq) {
+  selected = VIVID_PQ;
 } else {
   selected = NONE;  // 普通 HDR10
 }
 ```
 
-优先级：用户选「自动」→ DV 8.1 → HDR10+ → HDR10；用户明确选 HDR10+ → HDR10+ →
-HDR10；用户明确选 Dolby Vision → **DV 8.1 → HDR10（直落）** —— 客户端的 DV
-请求只携带 DV 能力位，主机任一门失败即裁决为纯 HDR10，不经过 HDR10+ 中转。
+这类会话按 **DV 8.1 → HDR10+ → HDR Vivid PQ → 基础 HDR10** 的顺序选择。
+每个候选格式都要满足客户端能力和编码器条件。例如，客户端上报 DV 8.1 和 HDR Vivid PQ、缺少
+Direct Surface 时，只要编码器支持 Vivid PQ，就会选中 Vivid PQ。
+
+在 HEVC 或 AV1 PQ 会话中，显式选择 HDR10+ 时，无法选中 HDR10+ 就回退到基础 HDR10。
+客户端显式选 Dolby Vision 且只上报 DV 能力位时，DV 条件不满足也会回退到基础 HDR10。
 
 服务器必须把最终结果回传：`selected_dynamic_hdr_format`、
 `selected_dolby_vision_profile`、`selected_dolby_vision_level`、`fallback_reason`。
@@ -420,9 +438,7 @@ golden bitstream 测试。验收：每个 AU 恰好一个 RPU、`dovi_tool info`
 RPU、去除 RPU 后基础层仍是 HDR10、网络分片/重传/IDR 后仍可解码、不增加一帧缓冲。
 
 已落地：原生 RPU 写入器（dovi_tool 交叉验证）、HEVC 注入器与 golden tests、
-NVENC/AMF 编码会话接入（§3.6）。**网络 + 客户端侧端到端已验证**（2026-08-25
-OPPO 真机解码链路 + Sony 电视 Dolby Vision 点亮）；主机侧灰度开关在验证通过
-后移除，协商无条件参与。
+NVENC/AMF 编码会话接入（§3.6）。网络与客户端侧端到端已验证，协商无条件参与。
 
 ### Phase 2：实时 L1 元数据（主机端已随编码接入落地）
 
@@ -545,10 +561,9 @@ Dolby：Profile 8.1，单层 HDR10 兼容 BL，动态 L1，静态 L5/L6，无 EL
   ○ HDR10              使用静态 HDR
 ```
 
-主机侧 UI 决策：**不做格式选择界面**。曾在验证期存在的 `dolby_vision`
-灰度开关已在 Sony 电视点亮后移除 —— 安全边界由协商模型本身提供（客户端
-不报 DV 位就永远不会协商出 DV）；降级原因、失败缓存、兼容性提示全部由
-客户端展示（§5.4/§5.5）。
+主机侧 UI 决策：**不做格式选择界面**，也不设主机侧格式开关 —— 安全边界由
+协商模型本身提供（客户端不报 DV 位就永远不会协商出 DV）；降级原因、失败
+缓存、兼容性提示全部由客户端展示（§5.4/§5.5）。
 
 **最正确的实施顺序不是先把动态 RPU 写进 Sunshine**，而是先用一条确定正确的
 Profile 8.1 测试码流打通 Moonlight V+ 的 `video/dolby-vision → Direct Surface`。

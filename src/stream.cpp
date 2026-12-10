@@ -85,6 +85,9 @@ extern "C" {
 #include "rtsp.h"
 #include "src/log_text.h"
 #include "stream.h"
+#ifdef _WIN32
+  #include "usb_stream_tunnel.h"
+#endif
 #include "streaming/broadcast_send.h"
 #include "streaming/display_recovery.h"
 #include "streaming/dynamic_param_protocol.h"
@@ -95,6 +98,7 @@ extern "C" {
 #include "streaming/video_pacing.h"
 #include "streaming/video_packet_layout.h"
 #include "streaming/video_fec_order.h"
+#include "streaming/video_ccfb.h"
 #include "sync.h"
 #include "thread_safe.h"
 #include "tray/system_tray.h"
@@ -104,6 +108,7 @@ extern "C" {
 
 #include "clipboard_bridge.h"
 #include "cursor_channel.h"
+#include "file_transfer/file_transfer_pull.h"
 #include "platform/common.h"
 #ifdef _WIN32
   #include "platform/windows/mmcss_audio.h"
@@ -253,7 +258,16 @@ namespace stream {
       }
     };
 
-    boost::atomic_flag global_cancel_pending = BOOST_ATOMIC_FLAG_INIT;
+    // Pending global cancel state: a cancel is accepted while idle, and an
+    // explicit /cancel arriving while one is pending merges into it. The
+    // terminate intent is sticky: once any accepted request wants the app
+    // terminated, the in-flight cancel ends the app too.
+    enum cancel_state_e : int {
+      cancel_idle = 0,
+      cancel_stop = 1,
+      cancel_stop_and_terminate = 2,
+    };
+    boost::atomic<int> global_cancel_state { cancel_idle };
 
     std::uint32_t
     read_dynamic_param_u32(std::string_view payload, std::size_t offset) {
@@ -725,6 +739,7 @@ namespace stream {
     safe::shared_t<broadcast_ctx_t>::ptr_t broadcast_ref;
 
     boost::asio::ip::address localAddress;
+    std::optional<boost::asio::ip::address> refresh_rtsp_peer;  // Set at session start when endpoint refresh is negotiated.
 
     // 添加客户端名称字段
     std::string client_name;
@@ -745,8 +760,13 @@ namespace stream {
 
     struct {
       std::string ping_payload;
+#ifdef _WIN32
+      std::shared_ptr<usb_stream_tunnel::video_channel> direct_usb;
+      std::atomic_bool direct_usb_waiting_idr { false };
+#endif
 
-      std::uint32_t lowseq;
+      std::uint64_t lowseq;
+      std::unique_ptr<streaming::video_ccfb_t> ccfb;
       udp::endpoint peer;
 
       std::optional<crypto::cipher::gcm_t> cipher;
@@ -841,6 +861,7 @@ namespace stream {
     std::uint64_t broadcast_session_id = 0;
     std::shared_ptr<void> nvidia_vsync_lease;
     std::shared_ptr<void> touch_keyboard_lease;
+    std::shared_ptr<std::atomic_bool> privacy_lease;
 
     // 保存 launch_session 的关键字段，用于动态参数更新
     bool enable_sops { false };
@@ -1453,6 +1474,21 @@ namespace stream {
       }
     }
   }  // namespace fec
+
+  std::size_t
+  max_encodable_frame_bytes(int packetsize) noexcept {
+    static_assert(sizeof(video_packet_raw_t) == 32, "Video packet header must be 32 bytes");
+    // Mirrors videoBroadcastThread: one RS block is packetsize + MAX_RTP_HEADER_SIZE bytes and
+    // holds a video_packet_raw_t followed by packetsize - sizeof(NV_VIDEO_PACKET) encoded bytes;
+    // the short frame header leads the first block. Each data packet therefore fills exactly one
+    // block whether or not the per-packet headers are counted, so the frame needs
+    // ceil((frame + header) / payload_blocksize) data packets and no more than
+    // video_fec::max_data_shards_per_frame of them.
+    const auto payload_blocksize = packetsize - static_cast<int>(sizeof(NV_VIDEO_PACKET));
+    if (payload_blocksize <= 0) return 0;
+    return video_fec::max_data_shards_per_frame * static_cast<std::size_t>(payload_blocksize) -
+           sizeof(video_short_frame_header_t);
+  }
 
   std::vector<uint8_t>
   replace(const std::string_view &original, const std::string_view &old, const std::string_view &_new) {
@@ -2303,6 +2339,23 @@ namespace stream {
         status->microphone_present, status->microphone_muted);
     });
 
+    server->map(SS_VIDEO_CCFB_PTYPE, [](session_t *session, const std::string_view &payload) {
+      if (!session->video.ccfb) return;
+      const auto stats = session->video.ccfb->feedback(payload, std::chrono::steady_clock::now());
+      if (!stats) return;
+      BOOST_LOG(debug) << "RFC 8888 session=" << session->launch_session_id << " sent=" << stats->sent
+                       << " covered=" << stats->covered << " received=" << stats->received
+                       << " parity_received=" << stats->parity_received << " CE=" << stats->ce
+                       << " all_shards_timed_frames=" << stats->all_shards_timed_frames;
+      const auto log_span = [&](const char *kind, const auto &span) {
+        if (span) BOOST_LOG(debug) << "RFC 8888 session=" << session->launch_session_id << " " << kind << "=" << span->frame
+                                   << " tx_ms=" << span->tx_ms << " rx_ms=" << span->rx_ms
+                                   << " spread_ms=" << span->rx_ms - span->tx_ms;
+      };
+      log_span("peak_regular_frame", stats->peak_regular);
+      log_span("peak_IDR", stats->peak_idr);
+    });
+
     server->map(0x5510, [](session_t *session, const std::string_view &payload) {
       if (!session->config.fec_feedback || session->config.monitor.videoFormat == LI_PYROWAVE_VIDEO_FORMAT || payload.size() != 12) return;
       uint32_t values[3];
@@ -2660,6 +2713,7 @@ namespace stream {
 
           if (session->lifecycle.state() == session::state_e::STOPPING) {
             clipboard_bridge::bridge_t::instance().session_stopped(session->launch_session_id);
+            file_transfer_pull::session_stopped(session->launch_session_id);
             text_context::bridge_t::instance().session_stopped(session->launch_session_id);
             cursor_channel::remove_session(session->launch_session_id);
             pos = server->_sessions->erase(pos);
@@ -2895,6 +2949,7 @@ namespace stream {
       // final shutdown path instead, make the same paired lifecycle update here
       // so capability/session_count cannot retain stale launch IDs.
       clipboard_bridge::bridge_t::instance().session_stopped(session->launch_session_id);
+      file_transfer_pull::session_stopped(session->launch_session_id);
       text_context::bridge_t::instance().session_stopped(session->launch_session_id);
       cursor_channel::remove_session(session->launch_session_id);
 
@@ -3795,6 +3850,8 @@ namespace stream {
 
       frame_network_latency_logger.first_point_now();
 
+      const auto &prefix = packet->pyrowave_prefix;
+      if (prefix && prefix->cancelled.load(std::memory_order_relaxed)) continue;
       auto session = live_sessions.snapshot(packet->channel_data);
       if (!session || session->lifecycle.state() != session::state_e::RUNNING) {
         BOOST_LOG(debug) << "Dropping a video packet of a session that has ended"sv;
@@ -3819,6 +3876,18 @@ namespace stream {
         }
         if (recovery.discard) continue;
       }
+#ifdef _WIN32
+      if (session->video.direct_usb && !session->video.direct_usb->active()) {
+        session::stop(*session, session::stop_reason_e::video_ended);
+        continue;
+      }
+      if (session->video.direct_usb && session->video.direct_usb_waiting_idr.load(std::memory_order_acquire) && !packet->is_idr()) {
+        continue;
+      }
+      if (session->video.direct_usb && packet->is_idr()) {
+        session->video.direct_usb_waiting_idr.store(false, std::memory_order_release);
+      }
+#endif
       session->last_video_activity_ms.store(steady_now_ms(), std::memory_order_relaxed);
       {
         // the queue is shared by all video sessions: a clear is counted for the session whose packet is handled next (exact with one stream, which is the usual case)
@@ -3857,7 +3926,7 @@ namespace stream {
 
       auto peer_address = session->video.peer.address();
       const auto peer_port = session->video.peer.port();
-      const auto source_address = session->localAddress;
+      const auto source_address = media_source_address(session->refresh_rtsp_peer, peer_address, session->localAddress);
 
       std::string_view payload { reinterpret_cast<const char *>(packet->data()), packet->data_size() };
       std::vector<uint8_t> payload_with_replacements;
@@ -3876,7 +3945,10 @@ namespace stream {
         }
       }
 
-      const auto encoded_bytes = payload.size();
+      const bool prefix_only = prefix && payload.size() == prefix->bytes;
+      const auto encoded_bytes = prefix ? prefix->frame_bytes : payload.size();
+      const std::size_t already_sent = prefix && !prefix_only && prefix->sent ? prefix->bytes : 0;
+      payload.remove_prefix(already_sent);
       const bool is_pyrowave = session->config.monitor.videoFormat == LI_PYROWAVE_VIDEO_FORMAT;
       if (is_pyrowave && payload.empty()) {
         BOOST_LOG(error) << "[PyroWaveTransport] discarding empty video frame " << packet->frame_index();
@@ -3904,7 +3976,7 @@ namespace stream {
         processing_start = packet->pipeline_trace->capture_ready;
       }
 
-      if (processing_start) {
+      if (processing_start && !prefix_only) {
         auto duration_to_latency = [](const std::chrono::steady_clock::duration &duration) {
           const auto duration_us = std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
           return (uint16_t) std::clamp<decltype(duration_us)>((duration_us + 50) / 100, 0, std::numeric_limits<uint16_t>::max());
@@ -3962,7 +4034,7 @@ namespace stream {
       streaming::packetize_video_frame(packetized_frame, sizeof(video_packet_raw_t), payload_blocksize, frame_prefix, payload);
       payload = { reinterpret_cast<const char *>(packetized_frame.data()), packetized_frame.size() };
 
-      const auto frame_data = (payload.size() + blocksize - 1) / blocksize;
+      const auto frame_data = prefix ? encoded_bytes / payload_blocksize : (payload.size() + blocksize - 1) / blocksize;
       if (!is_pyrowave) {
         const auto now = steady_now_ms();
         requested_fec = session->config.fec_control->percentage(frame_data, session->config.minRequiredFecPackets, now);
@@ -3990,13 +4062,7 @@ namespace stream {
         fecPercentage = 0;
       }
       const auto fec_blocks_needed = layout->count;
-      std::array<std::string_view, video_fec::max_blocks> fec_blocks;
-      size_t offset = 0;
-      for (size_t i = 0; i < fec_blocks_needed; ++i) {
-        const auto bytes = std::min(payload.size() - offset, static_cast<size_t>(layout->blocks[i].data) * blocksize);
-        fec_blocks[i] = payload.substr(offset, bytes);
-        offset += bytes;
-      }
+      const auto fec_blocks = video_fec::slice_blocks(*layout, payload, already_sent / payload_blocksize, blocksize);
 
       const auto frame_send_begin = std::chrono::steady_clock::now();
       try {
@@ -4034,15 +4100,27 @@ namespace stream {
         // capture presentation timestamp. Frames without a capture timestamp
         // (intentional duplicates) take the time this frame's send starts.
         const bool frame_is_dupe = !packet->frame_timestamp;
-        const auto presentation_time = packet->frame_timestamp.value_or(pacing.start);
+        const auto presentation_time = prefix && prefix->presentation_time ? *prefix->presentation_time : packet->frame_timestamp.value_or(pacing.start);
+        if (prefix_only) prefix->presentation_time = presentation_time;
         const auto timestamp = video_rtp_timestamp(presentation_time, video_epoch);
 
         std::size_t frame_sent_packets = 0;  // packets of this frame that reached the socket: a frame that could not be sent is not a sent frame
+        auto wire_layout = *layout;
+        if (prefix) {
+          for (size_t g = 0; g < wire_layout.count; ++g) {
+            auto count = (fec_blocks[g].payload.size() + blocksize - 1) / blocksize;
+            wire_layout.blocks[g] = {static_cast<uint16_t>(count), 0, 0};
+          }
+        }
+        bool direct_usb_frame_failed = false;
+        auto *ccfb = session->video.ccfb.get();
+        std::array<uint64_t, 64> batch_sequences {};
         const size_t prefixsize = session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0;
         const bool mixed = session->config.interleave_video_fec && !is_pyrowave && video_fec::should_interleave(*layout);
-        const auto prepare_block = [&](size_t blockIndex, uint32_t base, size_t prefix) {
-          const auto current_payload = fec_blocks[blockIndex];
-          const auto packets = layout->blocks[blockIndex].data;
+        const auto prepare_block = [&](size_t blockIndex, uint64_t base, size_t prefix) {
+          const auto &slice = fec_blocks[blockIndex];
+          const auto current_payload = slice.payload;
+          const auto packets = wire_layout.blocks[blockIndex].data;
           for (size_t x = 0; x < packets; ++x) {
             auto *inspect = (video_packet_raw_t *) &current_payload[x * blocksize];
 
@@ -4054,20 +4132,20 @@ namespace stream {
             inspect->packet.multiFecBlocks = (blockIndex << 4) | ((fec_blocks_needed - 1) << 6);
 
             inspect->packet.flags = FLAG_CONTAINS_PIC_DATA;
-            if (x == 0) {
+            if (x + slice.first_shard == 0) {
               inspect->packet.flags |= FLAG_SOF;
             }
-            if (x == packets - 1) {
+            if (x + slice.first_shard + 1 == layout->blocks[blockIndex].data) {
               inspect->packet.flags |= FLAG_EOF;
             }
           }
-          return fec::prepare(current_payload, blocksize, layout->blocks[blockIndex], prefix);
+          return fec::prepare(current_payload, blocksize, wire_layout.blocks[blockIndex], prefix);
         };
         const auto stamp_shard = [&](video_packet_raw_t *inspect, char *prefix_bytes, const fec::fec_t &shards,
-                                     size_t blockIndex, uint32_t base, size_t x, uint8_t finished) {
+                                     size_t blockIndex, uint64_t base, size_t x, uint8_t finished) {
           inspect->packet.fecInfo =
-            (x << 12 |
-              shards.data_shards << 22 |
+            ((x + fec_blocks[blockIndex].first_shard) << 12 |
+              static_cast<uint32_t>(layout->blocks[blockIndex].data) << 22 |
               shards.percentage << 4) | (mixed ? SS_FEC_INFO_INTERLEAVED : 0);
 
           inspect->rtp.header = 0x80 | FLAG_EXTENSION;
@@ -4100,6 +4178,8 @@ namespace stream {
           }
         };
         const auto send_batch = [&](platf::batched_send_info_t &batch_info) {
+          if (direct_usb_frame_failed || (prefix_only && prefix->cancelled.load(std::memory_order_relaxed)) ||
+              session->lifecycle.state() != session::state_e::RUNNING) return;
           const size_t current_batch_size = batch_info.block_count;
           // Do pacing within the frame.
           // Also trigger pacing before the first send_batch() of the frame
@@ -4124,8 +4204,42 @@ namespace stream {
           }
 
           frame_send_batch_latency_logger.first_point_now();
-          const auto result = streaming::submit_video_batch(batch_info,
-            [&] { return session->lifecycle.state() == session::state_e::RUNNING; }, platf::send_batch, platf::send);
+          streaming::video_batch_result_t result;
+#ifdef _WIN32
+          if (session->video.direct_usb) {
+            std::vector<char> batch;
+            batch.reserve(current_batch_size * (batch_info.header_size + batch_info.payload_size + 2));
+            bool valid = true;
+            for (size_t i = batch_info.block_offset; i < batch_info.block_offset + current_batch_size; ++i) {
+              std::string_view header = batch_info.header_size ? std::string_view(batch_info.headers + i * batch_info.header_size, batch_info.header_size) : std::string_view {};
+              auto data = batch_info.buffer_for_payload_offset(i * batch_info.payload_size);
+              if (!usb_stream_tunnel::append_video_datagram(batch, header, {data.buffer, batch_info.payload_size})) {
+                valid = false;
+                break;
+              }
+            }
+            if (valid && session->video.direct_usb->enqueue(std::move(batch))) {
+              result.sent = current_batch_size;
+            } else {
+              direct_usb_frame_failed = true;
+              if (!session->video.direct_usb_waiting_idr.exchange(true)) session->video.idr_events->raise(true);
+              if (!session->video.direct_usb->active()) session::stop(*session, session::stop_reason_e::video_ended);
+            }
+          } else
+#endif
+          result = streaming::submit_video_batch(batch_info,
+            [&] { return session->lifecycle.state() == session::state_e::RUNNING; }, platf::send_batch, platf::send, [&](size_t first, size_t count) {
+              if (!ccfb) return;
+              const auto now = std::chrono::steady_clock::now();
+              size_t offset = first - batch_info.block_offset;
+              while (count) {
+                size_t run = 1;
+                while (run < count && batch_sequences[offset + run] == batch_sequences[offset] + run) ++run;
+                ccfb->submitted(batch_sequences[offset], run, now);
+                offset += run;
+                count -= run;
+              }
+            });
           transport_sample.packets_attempted += current_batch_size;
           if (result.batch.error) transport_sample.last_batch_error = result.batch.error;
           transport_sample.fallback_batches += result.batch.status == platf::batch_send_status_e::fallback;
@@ -4151,7 +4265,16 @@ namespace stream {
           ratecontrol_frame_packets_sent += current_batch_size;
         };
 
-        video_fec::send_frame(*layout, mixed, session->video.lowseq, [&](const auto &bases) {
+        if (ccfb) {
+          auto seq = session->video.lowseq;
+          for (size_t g = 0; g < wire_layout.count; ++g) {
+            const auto &block = wire_layout.blocks[g];
+            const size_t count = block.data + block.parity;
+            if (count) ccfb->prepare(seq, count, packet->frame_index(), packet->is_idr(), seq + block.data);
+            seq += count;
+          }
+        }
+        video_fec::send_frame(wire_layout, mixed, session->video.lowseq, [&](const auto &bases) {
           // The worker reads immutable RS input. Stamp and encrypt only the wire
           // copy so neither the RTP header nor ciphertext can race parity generation.
           std::vector<fec::fec_t> groups;
@@ -4185,6 +4308,7 @@ namespace stream {
             auto *raw = wire + prefixsize;
             std::memcpy(raw, group.data(x), blocksize);
             stamp_shard(reinterpret_cast<video_packet_raw_t *>(raw), wire, group, g, bases[g], x, finished);
+            if (ccfb) batch_sequences[batch.block_count] = bases[g] + x;
             if (++batch.block_count == send_batch_size) {
               send_batch(batch);
               batch.block_count = 0;
@@ -4192,7 +4316,8 @@ namespace stream {
           });
           if (batch.block_count) send_batch(batch);
           video_pacer.end_frame(pacing, ratecontrol_frame_packets_sent, blocksize, std::chrono::steady_clock::now());
-        }, [&](size_t g, uint32_t base) {
+        }, [&](size_t g, uint64_t base) {
+          if (!wire_layout.blocks[g].data || direct_usb_frame_failed) return;
           frame_fec_latency_logger.first_point_now();
           auto shards = prepare_block(g, base, prefixsize);
           fec::calculate_parity(shards);
@@ -4202,6 +4327,7 @@ namespace stream {
             (uintptr_t) sock.native_handle(), peer_address, peer_port, source_address};
           for (size_t x = 0; x < shards.size(); ++x) {
             stamp_shard(reinterpret_cast<video_packet_raw_t *>(shards.data(x)), shards.prefix(x), shards, g, base, x, 0);
+            if (ccfb) batch_sequences[batch.block_count] = base + x;
             if (++batch.block_count == send_batch_size || x + 1 == shards.size()) {
               send_batch(batch);
               batch.block_offset += batch.block_count;
@@ -4218,8 +4344,14 @@ namespace stream {
 
         frame_network_latency_logger.second_point_now_and_log();
         transport_sample.frame_send_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - network_start).count();
+        if (prefix_only) {
+          prefix->sent = !direct_usb_frame_failed && frame_sent_packets == prefix->bytes / payload_blocksize;
+          if (prefix->sent) perf::record_pyrowave_queue_event(session->launch_session_id, perf::pyrowave_queue_event_e::prefix_submitted);
+          continue;
+        }
 
         // stream health: the time this frame took to send, and how long after its packet was ready the last byte left
+        if (session->video.ccfb) session->video.ccfb->finish(packet->frame_index());
         {
           const auto frame_send_end = std::chrono::steady_clock::now();
           const auto ms_between = [](const auto &a, const auto &b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -4328,7 +4460,7 @@ namespace stream {
 
       auto peer_address = session->audio.peer.address();
       const auto peer_port = session->audio.peer.port();
-      const auto source_address = session->localAddress;
+      const auto source_address = media_source_address(session->refresh_rtsp_peer, peer_address, session->localAddress);
 
       auto sequenceNumber = session->audio.sequenceNumber;
       auto timestamp = session->audio.timestamp;
@@ -4693,7 +4825,9 @@ namespace stream {
 
       TUPLE_2D_REF(recv_peer, msg, *msg_opt);
       if (refresh && refresh->port()) {
-        BOOST_LOG(debug) << "Authenticated initial UDP endpoint for session " << session->launch_session_id;
+        BOOST_LOG(info) << "endpoint_auto_refresh: initial UDP endpoint verified: " << recv_peer
+                        << (recv_peer.address() != peer.address() ? " (cross-IP challenge/response)" : "")
+                        << ", session=" << session->launch_session_id;
       }
       else if (!refresh && msg.find(expected_payload) != std::string::npos) {
         // Match the new PING payload format
@@ -4715,7 +4849,11 @@ namespace stream {
       return 0;
     }
 
-    BOOST_LOG(error) << "Initial Ping Timeout"sv;
+    // A valid same-IP probe always publishes the port, so an unconfirmed refresh
+    // state with valid probes has only seen cross-IP traffic.
+    const bool unconfirmed_cross_ip_probe = refresh && !refresh->port() && refresh->stats().valid_probes != 0;
+    BOOST_LOG(error) << "Initial Ping Timeout"sv
+                     << (unconfirmed_cross_ip_probe ? ": received a cross-IP probe but no UDP endpoint was confirmed" : "");
     return -1;
   }
 
@@ -4730,16 +4868,27 @@ namespace stream {
     while_starting_do_nothing(session->lifecycle);
 
     auto ref = broadcast_shared.ref();
-    auto error = recv_ping(session, ref, socket_e::video, session->video.ping_payload, session->video.peer, config::stream.ping_timeout);
-    if (error < 0) {
+#ifdef _WIN32
+    if (!session->video.direct_usb) {
+#endif
+      auto error = recv_ping(session, ref, socket_e::video, session->video.ping_payload, session->video.peer, config::stream.ping_timeout);
+      if (error < 0) return;
+#ifdef _WIN32
+    }
+    else if (!session->video.direct_usb->wait_for_reader(config::stream.ping_timeout)) {
+      BOOST_LOG(warning) << "Direct USB video reader did not start";
       return;
     }
+#endif
 
     auto refresh_cleanup = util::fail_guard([&]() {
       if (auto refresh = session->video.endpoint_refresh.load(std::memory_order_acquire)) {
         log_endpoint_refresh_summary(*session, "video", refresh->stats());
       }
       session->video.endpoint_refresh.store(endpoint_refresh_ptr {}, std::memory_order_release);
+#ifdef _WIN32
+    if (!session->video.direct_usb)
+#endif
       ref->message_queue_queue->raise(socket_e::video, av_session_id_t { session->video.ping_payload }, nullptr, nullptr);
     });
 
@@ -4753,7 +4902,7 @@ namespace stream {
     auto video_config = session->config.monitor;
 #ifdef _WIN32
     // ms-wts-query-session-20261121, Remarks: retain the console/RDP distinction.
-    if ((is_running_as_system_user || !display_device::w_utils::is_current_session_rdp()) &&
+    if (!session->privacy_lease && (is_running_as_system_user || !display_device::w_utils::is_current_session_rdp()) &&
         (session->use_vdd || video_config.display_name == VDD_NAME || display_device::get_display_friendly_name(video_config.display_name) == ZAKO_NAME)) video_config.display_name = VDD_NAME;
 #endif
     video_config.perf_session_id = session->launch_session_id;
@@ -5112,28 +5261,36 @@ namespace stream {
     }
 
     void
-    request_global_cancel(std::string_view source, bool require_no_video_session) {
-      if (!global_cancel_pending.test_and_set(boost::memory_order_acq_rel)) {
+    request_global_cancel(std::string_view source, bool require_no_video_session, bool terminate_app) {
+      const int desired = terminate_app ? cancel_stop_and_terminate : cancel_stop;
+      int expected = cancel_idle;
+      if (global_cancel_state.compare_exchange_strong(expected, desired, boost::memory_order_acq_rel, boost::memory_order_acquire)) {
         BOOST_LOG(info) << source << " accepted; stopping all streaming sessions asynchronously"sv;
         rtsp_stream::terminate_sessions_async_if(
           stop_reason_e::client_cancel,
           [require_no_video_session]() {
-            return !require_no_video_session ||
-                   (video_session_count() == 0 &&
-                     rtsp_stream::pending_session_count() == 0);
+            const bool cancel = !require_no_video_session ||
+                                (video_session_count() == 0 && rtsp_stream::pending_session_count() == 0);
+#ifdef _WIN32
+            if (cancel) display_device::session_t::get().revoke_privacy_tickets();
+#endif
+            return cancel;
           },
           [](bool termination_started) {
-            auto clear_pending = util::fail_guard([]() {
-              global_cancel_pending.clear(boost::memory_order_release);
-            });
-
             if (!termination_started) {
+              // The cancel was superseded (for example by a client resuming);
+              // release the slot so later requests are accepted.
+              global_cancel_state.exchange(cancel_idle, boost::memory_order_acq_rel);
               return;
             }
 
             try {
-              if (proc::proc.running() > 0) {
-                proc::proc.terminate();
+              // Consume the merged intent: an explicit /cancel that arrived
+              // while this cancel was pending upgrades the slot to terminate.
+              if (global_cancel_state.exchange(cancel_idle, boost::memory_order_acq_rel) == cancel_stop_and_terminate) {
+                if (proc::proc.running() > 0) {
+                  proc::proc.terminate();
+                }
               }
             }
             catch (const std::exception &e) {
@@ -5157,6 +5314,10 @@ namespace stream {
           });
       }
       else {
+        // Merge into the in-flight cancel; upgrading to terminate is sticky.
+        if (terminate_app && expected == cancel_stop) {
+          global_cancel_state.compare_exchange_strong(expected, cancel_stop_and_terminate, boost::memory_order_acq_rel, boost::memory_order_acquire);
+        }
         BOOST_LOG(debug) << "Global app cancel is already in progress"sv;
       }
     }
@@ -5172,6 +5333,9 @@ namespace stream {
                       << " [client_uuid="sv << session.client_cert_uuid
                       << ", reason="sv << stop_reason_name(reason) << ']';
 
+#ifdef _WIN32
+      if (session.video.direct_usb) session.video.direct_usb->close();
+#endif
       session.shutdown_event->raise(true);
       session.audio.mat_progress.wake();
     }
@@ -5360,7 +5524,8 @@ namespace stream {
           if (config::stream.stop_on_last_video_session &&
               stop_reason != stop_reason_e::client_cancel &&
               stop_reason != stop_reason_e::host_terminate) {
-            request_global_cancel("Automatic cancel after the last video session ended"sv, true);
+            request_global_cancel("Automatic cancel after the last video session ended"sv, true,
+              config::stream.stop_and_terminate_on_last_video_session);
           }
         }
       }
@@ -5368,6 +5533,7 @@ namespace stream {
       enter(streaming::join_stage_e::bookkeeping);
       session.nvidia_vsync_lease.reset();
       session.touch_keyboard_lease.reset();
+      session.privacy_lease.reset();
       perf::end_session(session.launch_session_id);
       {
         // what the clipboard did in this session, as fixed words (counts and the offer decision only; never content)
@@ -5477,6 +5643,9 @@ namespace stream {
 
       session.control.expected_peer_address = addr_string;
       auto addr = boost::asio::ip::make_address(addr_string);
+      if (session.config.endpoint_auto_refresh) {
+        session.refresh_rtsp_peer = addr;
+      }
       session.video.peer.address(addr);
       session.video.peer.port(0);
       session.audio.peer.address(addr);
@@ -5648,6 +5817,7 @@ namespace stream {
       session->launch_session_id = launch_session.id;
       session->nvidia_vsync_lease = launch_session.nvidia_vsync_lease;
       session->touch_keyboard_lease = launch_session.touch_keyboard_lease;
+      if (!launch_session.control_only) session->privacy_lease = launch_session.privacy_lease;
       session->created_at_ms = steady_now_ms();
 
       session->client_name = launch_session.client_name;
@@ -5674,7 +5844,13 @@ namespace stream {
       session->config = config;
       if (config.audio.mat_live_recovery && config.audio.mat_live)
         session->audio.recovery.initialize(config.audio.mat_live->profile.epoch, config.audio.mat_live_recovery, config.audio.mat_live->ssrc);
+      if (config.video_ccfb) {
+        session->video.ccfb.reset(new (std::nothrow) streaming::video_ccfb_t());
+        if (session->video.ccfb) BOOST_LOG(info) << "RFC 8888 video feedback negotiated for session " << launch_session.id;
+      }
       session->config.monitor.capture_target = std::make_shared<streaming::capture_target_t>();
+      session->config.monitor.pin_display = static_cast<bool>(session->privacy_lease);
+      session->config.monitor.allow_vdd_autoselect = true;
 
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
@@ -5693,6 +5869,9 @@ namespace stream {
       session->video.dynamic_param_change_events = mail->event<video::dynamic_param_t>(mail::dynamic_param_change);
       session->video.lowseq = 0;
       session->video.ping_payload = launch_session.av_ping_payload;
+#ifdef _WIN32
+      session->video.direct_usb = launch_session.direct_usb_video;
+#endif
       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {
         BOOST_LOG(info) << "Video encryption enabled"sv;
         session->video.cipher = crypto::cipher::gcm_t {

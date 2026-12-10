@@ -112,3 +112,6 @@ foundation-sunshine/
 
 # Sunshine DualSense .NET build outputs
 .claude/
+
+# Architecture drafts stay local until finalized.
+docs/architecture/

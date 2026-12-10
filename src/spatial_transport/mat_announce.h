@@ -20,6 +20,7 @@ namespace rtsp_stream {
       auto value = line.substr(colon + 1);
       if (value.ends_with(' ')) value.remove_suffix(1);
       if (!args.emplace(name, value).second) {
+        if (name == "x-ml-video.usbStreamVersion") return "Duplicate USB video version";
         if (name == "x-ml-general.endpointAutoRefreshVersion") return "Duplicate endpoint refresh version";
         if (name == "x-ml-audio.codec" || name.starts_with("x-ml-audio.mat-")) return "Bad Request";
       }

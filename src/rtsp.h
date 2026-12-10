@@ -5,6 +5,7 @@
 #pragma once
 
 #include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -14,6 +15,7 @@
 #include <boost/process/v1.hpp>
 
 #include "crypto.h"
+#include "display_device/physical_screen_mode.h"
 #include "hdr/client_display_capabilities.h"
 #include "image_enhancement/config.h"
 #include "launch_session_manager.h"
@@ -26,6 +28,12 @@ namespace stream::session {
 namespace spatial_transport {
   struct LiveSession;
 }
+
+#ifdef _WIN32
+namespace usb_stream_tunnel {
+  class video_channel;
+}
+#endif
 
 namespace rtsp_stream {
   constexpr auto RTSP_SETUP_PORT = 21;
@@ -68,6 +76,7 @@ namespace rtsp_stream {
     // Shared with the active stream after RTSP allocation; released on failure/expiry.
     std::shared_ptr<void> nvidia_vsync_lease;
     std::shared_ptr<void> touch_keyboard_lease;
+    std::shared_ptr<std::atomic_bool> privacy_lease;
 
     bool host_audio;
     std::string unique_id;
@@ -85,6 +94,7 @@ namespace rtsp_stream {
     bool enable_mic { false };
     bool smooth_video_pacing { false };
     bool use_vdd;
+    display_device::physical_screen_mode_e physical_screen_mode { display_device::physical_screen_mode_e::follow_host };
     int custom_screen_mode;
 
     // Client-declared intent to use the on-screen touch keyboard during the
@@ -152,6 +162,9 @@ namespace rtsp_stream {
     int mat_unavailable_reason = 0;
     bool mat_live_selected { false };
     std::shared_ptr<spatial_transport::LiveSession> mat_live;
+#ifdef _WIN32
+    std::shared_ptr<usb_stream_tunnel::video_channel> direct_usb_video;
+#endif
   };
 
   launch_ticket_register_e

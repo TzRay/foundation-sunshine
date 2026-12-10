@@ -9,6 +9,7 @@
 #include <audioclient.h>
 #include <avrt.h>
 #include <chrono>
+#include <future>
 #include <mmdeviceapi.h>
 #include <mutex>
 #include <newdev.h>
@@ -449,10 +450,11 @@ namespace platf::audio {
 
   /// Raises a gate when a playback device appears, becomes active, or becomes the default: the wait for a device ends at once
   /// instead of at the next poll (IMMNotificationClient, Microsoft Learn: "Device events in the Core Audio APIs").
+  /// The same events may be the return of the device a pending default-sink restore waits for, so the owner hears about them too.
   class device_arrival_t: public ::IMMNotificationClient {
   public:
-    explicit device_arrival_t(audio_default_wait::gate_t &gate):
-        gate { gate } {}
+    explicit device_arrival_t(audio_default_wait::gate_t &gate, std::function<void()> on_device_event):
+        gate { gate }, on_device_event { std::move(on_device_event) } {}
 
     // IUnknown implementation (unused by IMMDeviceEnumerator)
     ULONG STDMETHODCALLTYPE
@@ -484,6 +486,7 @@ namespace platf::audio {
       // the id is null when the last playback device went away
       if (flow == eRender && pwstrDefaultDeviceId) {
         gate.signal();
+        on_device_event();
       }
       return S_OK;
     }
@@ -491,6 +494,7 @@ namespace platf::audio {
     HRESULT STDMETHODCALLTYPE
     OnDeviceAdded(LPCWSTR pwstrDeviceId) {
       gate.signal();
+      on_device_event();
       return S_OK;
     }
 
@@ -503,6 +507,7 @@ namespace platf::audio {
     OnDeviceStateChanged(LPCWSTR pwstrDeviceId, DWORD dwNewState) {
       if (dwNewState & DEVICE_STATE_ACTIVE) {
         gate.signal();
+        on_device_event();
       }
       return S_OK;
     }
@@ -514,6 +519,7 @@ namespace platf::audio {
 
   private:
     audio_default_wait::gate_t &gate;
+    std::function<void()> on_device_event;
   };
 
   class audio_notification_t: public ::IMMNotificationClient {
@@ -1196,8 +1202,20 @@ namespace platf::audio {
     bool apply_process_route(const std::string &host, const std::string &target, bool keep) {
       if (!process_route_user_ && deferred_audio_routes.empty() && (target.empty() || (host == target && !keep))) return true;
       select_process_route_user();
-      return process_route_.apply(host, target, keep, audio_route::BedRouteJournal::new_owner,
+      const bool first = !process_route_.outstanding();
+      const bool ok = process_route_.apply(host, target, keep, audio_route::BedRouteJournal::new_owner,
         [this](const auto &sink) { return set_format(sink); }, read_role(), write_role(), report_role_error);
+      if (ok && first && process_route_.roles.owner.pid) {
+        if (pre_switch_original_roles.size() == process_route_.roles.original.size() &&
+            std::chrono::steady_clock::now() - pre_switch_roles_captured_at < std::chrono::seconds(30)) {
+          for (size_t i = 0; i < pre_switch_original_roles.size(); ++i) {
+            if (pre_switch_original_roles[i]) process_route_.roles.original[i] = *pre_switch_original_roles[i];
+          }
+        }
+        pre_switch_original_roles.clear();
+      }
+      if (ok) restore_pending = process_route_.assigned.empty() && process_route_.outstanding();
+      return ok;
     }
 
     void restore_assigned_sink() {
@@ -1383,6 +1401,8 @@ namespace platf::audio {
       } catch (const std::exception &e) {
         BOOST_LOG(warning) << "Windows audio route restoration: " << e.what();
       }
+      restore_pending = process_route_.outstanding();
+      if (restore_pending) schedule_restore_retry();
       // The Windows backend handles restoration per role. An all-role fallback
       // would override devices the user selected while streaming.
       return true;
@@ -1394,6 +1414,60 @@ namespace platf::audio {
       if (route_user) return bool(route);
 #endif
       return process_route_.outstanding();
+    }
+
+    void capture_original_defaults() override {
+      std::lock_guard lock { assigned_sink_mutex };
+      if (process_route_.outstanding()) return;
+#ifdef SUNSHINE_USER_AUDIO_ROUTE
+      if (route) return;
+#endif
+      pre_switch_original_roles.clear();
+      for (int role = 0; role < ERole_enum_count; ++role) {
+        pre_switch_original_roles.push_back(default_device_id_for_role(role));
+      }
+      pre_switch_roles_captured_at = std::chrono::steady_clock::now();
+    }
+
+    void
+    schedule_restore_retry() {
+      if (!restore_pending.load()) {
+        return;
+      }
+
+      std::lock_guard lock { restore_retry_mutex };
+      if (shutting_down) {
+        return;
+      }
+
+      // finished attempts are dropped; the queued and running ones are waited for at destruction
+      std::erase_if(restore_retry_tasks, [](std::future<void> &task) {
+        return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+      });
+      restore_retry_tasks.push_back(task_pool.push([this] { restore_retry(); }));
+    }
+
+    /**
+     * @brief One attempt of the pending restore, run by the task pool after a device event.
+     */
+    void
+    restore_retry() {
+      co_init_t co_init;
+      if (!co_init.initialized()) {
+        BOOST_LOG(warning) << "Couldn't initialize COM to restore the original audio sink: [0x"sv
+                           << util::hex(co_init.result()).to_string_view() << ']';
+        return;
+      }
+
+      std::lock_guard lock { assigned_sink_mutex };
+      if (restore_pending.load()) {
+        try {
+          release_process_route();
+          restore_pending = process_route_.outstanding();
+        } catch (const std::exception &e) {
+          BOOST_LOG(warning) << "Windows audio route retry: " << e.what();
+        }
+      }
     }
 
   public:
@@ -1637,26 +1711,47 @@ namespace platf::audio {
     }
 
     ~audio_control_t() override {
+      std::vector<std::future<void>> pending_retries;
+      {
+        std::lock_guard lock { restore_retry_mutex };
+        shutting_down = true;
+        pending_retries = std::move(restore_retry_tasks);
+      }
+
+      if (device_arrival_registered && device_enum) {
+        device_enum->UnregisterEndpointNotificationCallback(&device_arrival);
+      }
+
+      // the attempts reference this object, so they must be over before it goes away.
+      // A restore still waiting for its device is dropped here without a word.
+      for (auto &task : pending_retries) {
+        task.wait();
+      }
       if (process_route_.outstanding()) {
-        // One retry at final cleanup; leave an unavailable endpoint for the
-        // next context under this same Windows user.
         restore_sink_if_assigned({});
         if (process_route_.outstanding())
           deferred_audio_routes.defer(*process_route_user_, std::move(process_route_));
-      }
-      if (device_arrival_registered && device_enum) {
-        device_enum->UnregisterEndpointNotificationCallback(&device_arrival);
       }
     }
 
     policy_t policy;
     audio::device_enum_t device_enum;
     audio_default_wait::gate_t default_output_gate;
-    device_arrival_t device_arrival { default_output_gate };
+    device_arrival_t device_arrival { default_output_gate, [this] { schedule_restore_retry(); } };
     bool device_arrival_registered = false;
     audio_route::InProcessAudioRoute process_route_;
     std::optional<std::wstring> process_route_user_;
     std::mutex assigned_sink_mutex;
+    // the default roles captured before a display switch removed their device; set_sink() prefers
+    // them over a live capture, which only sees what Windows moved the default to. Guarded by the mutex.
+    std::vector<std::optional<std::wstring>> pre_switch_original_roles;
+    std::chrono::steady_clock::time_point pre_switch_roles_captured_at {};
+    // set while a restore waits for the original device; read without the mutex on the MMDevice callback thread
+    std::atomic_bool restore_pending { false };
+    // guards the queued attempts and `shutting_down`; never held across a COM call
+    std::mutex restore_retry_mutex;
+    std::vector<std::future<void>> restore_retry_tasks;
+    bool shutting_down = false;
     std::chrono::steady_clock::time_point last_virtual_sink_notification {};
     std::mutex last_virtual_sink_notification_mutex;
 

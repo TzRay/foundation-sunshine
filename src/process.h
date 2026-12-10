@@ -65,6 +65,7 @@ namespace proc {
     std::vector<std::string> detached;
 
     std::string name;
+    std::string default_id;  ///< the "default-id" of a shipped entry, "" otherwise (protocol clients use it to keep the English name)
     std::string cmd;
     std::string working_dir;
     std::string output;
@@ -95,7 +96,7 @@ namespace proc {
         _apps(std::move(apps)) {}
 
     int
-    execute(int app_id, std::shared_ptr<rtsp_stream::launch_session_t> launch_session);
+    execute_if_idle(const ctx_t &app, std::shared_ptr<rtsp_stream::launch_session_t> launch_session);
 
     /**
      * @return `_app_id` if a process is running, otherwise returns `0`
